@@ -27,8 +27,11 @@ Route::get('/user', CurrentUserController::class)->middleware('auth:sanctum');
 // 沒有 session）。跟 session 模式的 /auth/login、/auth/logout（routes/web.php，
 // SessionAuthController）刻意不共用，見 TokenLoginController 的類別註解。
 // 登入另外套 'login' limiter（每分鐘 5 次、依 IP），疊在整組 api 的 60 次之上。
+//
+// email＋密碼登入已停用：email-login.disabled 讓這條路由一律回 404（跟路由不存在一樣），
+// 擋在 throttle 之前。controller 與 limiter 保留，要恢復時拿掉這個別名，見 DisableEmailLogin。
 Route::post('/auth/login', [TokenLoginController::class, 'login'])
-    ->middleware('throttle:login')
+    ->middleware(['email-login.disabled', 'throttle:login'])
     ->name('api.auth.login');
 // 登出要求 Origin＝FRONTEND_URL（frontend.origin，理由見 EnsureFrontendOrigin），
 // 但不要求有效的 access token：bearer 或 refresh cookie 任一個就能撤銷自己的登入

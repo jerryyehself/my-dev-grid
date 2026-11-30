@@ -9,6 +9,7 @@ use App\Http\RefreshTokenCookie;
 use App\Logging\SecurityLog;
 use App\Services\RefreshTokenFamilies;
 use Dedoc\Scramble\Attributes\Endpoint;
+use Dedoc\Scramble\Attributes\ExcludeRouteFromDocs;
 use Dedoc\Scramble\Attributes\Response;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -35,6 +36,9 @@ class TokenLoginController extends Controller
 {
     use IssuesFrontendTokens;
 
+    // email＋密碼登入已停用（路由掛 email-login.disabled，一律 404，見 DisableEmailLogin），
+    // 不列進 API 文件。恢復登入時，這個 attribute 跟路由上的別名一起拿掉。
+    #[ExcludeRouteFromDocs]
     #[Endpoint(
         title: '登入',
         description: '以 email 與密碼登入，回傳 access token（有效 15 分鐘）；refresh token 另外以 httpOnly cookie 設定。帳號或密碼錯誤回 422。每個 IP 每分鐘最多 5 次。',

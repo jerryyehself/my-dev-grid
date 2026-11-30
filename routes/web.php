@@ -32,8 +32,10 @@ Route::middleware('throttle:social-login')->group(function () {
     Route::get('/auth/{provider}/callback', [SocialAuthController::class, 'callback'])
         ->name('auth.social.callback');
 });
+// email＋密碼登入已停用，跟 routes/api.php 的 /api/auth/login 一樣由 email-login.disabled 回 404
+// （見 DisableEmailLogin）；SessionAuthController 與 limiter 保留。
 Route::post('/auth/login', [SessionAuthController::class, 'login'])
-    ->middleware('throttle:login')
+    ->middleware(['email-login.disabled', 'throttle:login'])
     ->name('auth.login');
 Route::post('/auth/logout', [SessionAuthController::class, 'logout'])->name('auth.logout');
 
