@@ -8,7 +8,7 @@
 
 - `main` 接正式環境部署（§9），`develop` 是開發用的整合分支：合進 `develop` 不會部署到任何地方，只跑 CI。
 - 平常的 PR 從 `origin/develop` 開、對 `develop`，只改文件的也一樣，所以 `main` 上的文件會等到下次上線才更新。clone 裡沒有 `origin/develop` 的話，先 `git fetch origin develop:refs/remotes/origin/develop`。
-- 每週上線一次，這週要上的改動做完就上，不固定在哪一天。要不要上線一律先問使用者，就算 CI 全過也一樣。
+- 每週上線一次：這週排定的改動全部合進 `develop` 就上線，不固定在哪一天；到週末還沒全部完成，先問使用者要上已完成的部分，還是延到下週。要不要上線一律先問使用者，就算 CI 全過也一樣。
 - 前後端同一天上線時，後端先上、部署成功後再上前端，前端用到的新 API 才會已經在正式環境。
 - CI 在開往 `main`、`develop`、`release/**` 的 PR 都會跑，所以從 `release/*` 開往 `main` 的上線 PR、開到 release 分支的修正 PR 也會跑。
 - 開往 `main` 的 PR，來源分支只能是 `release/*`、`hotfix/*` 或 `dependabot/*`，由 `.github/workflows/main-source-branch.yml` 的 `main-source-branch` 檢查把關。
