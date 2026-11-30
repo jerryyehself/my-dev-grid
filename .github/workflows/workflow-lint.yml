@@ -69,4 +69,5 @@ jobs:
         run: python3 -m pip install --user "zizmor==${ZIZMOR_VERSION}"
 
       - name: Run zizmor
-        run: python3 -m zizmor --offline --min-severity low --format plain .github/workflows
+        run: |
+          "$HOME/.local/bin/zizmor" --offline --min-severity low --format plain .github/workflows
