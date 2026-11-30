@@ -5,10 +5,12 @@ namespace Tests\Feature;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use PHPUnit\Framework\Attributes\TestDox;
+use Tests\Concerns\BypassesDisabledEmailLogin;
 use Tests\TestCase;
 
 class SessionAuthControllerTest extends TestCase
 {
+    use BypassesDisabledEmailLogin;
     use RefreshDatabase;
 
     #[TestDox('email 與密碼正確時可登入')]

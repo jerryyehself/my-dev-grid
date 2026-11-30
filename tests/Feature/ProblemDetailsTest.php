@@ -15,6 +15,7 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestDox;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\Response;
+use Tests\Concerns\BypassesDisabledEmailLogin;
 use Tests\TestCase;
 
 /**
@@ -24,6 +25,7 @@ use Tests\TestCase;
  */
 class ProblemDetailsTest extends TestCase
 {
+    use BypassesDisabledEmailLogin;
     use RefreshDatabase;
 
     /**

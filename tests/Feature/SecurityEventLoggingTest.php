@@ -19,6 +19,7 @@ use Laravel\Socialite\Two\User as SocialiteUser;
 use Mockery;
 use PHPUnit\Framework\Attributes\TestDox;
 use RuntimeException;
+use Tests\Concerns\BypassesDisabledEmailLogin;
 use Tests\Concerns\CapturesSecurityEvents;
 use Tests\TestCase;
 use Throwable;
@@ -30,6 +31,7 @@ use Throwable;
  */
 class SecurityEventLoggingTest extends TestCase
 {
+    use BypassesDisabledEmailLogin;
     use CapturesSecurityEvents;
     use RefreshDatabase;
 

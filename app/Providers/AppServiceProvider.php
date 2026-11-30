@@ -109,7 +109,7 @@ class AppServiceProvider extends ServiceProvider
                 $openApi->secure(
                     SecurityScheme::http('bearer')
                         ->as(ApiSecurity::BEARER)
-                        ->setDescription('Sanctum API token。由 `POST /auth/login`、`POST /auth/refresh`、`POST /auth/session` 取得，有效 15 分鐘。')
+                        ->setDescription('Sanctum API token。由 `POST /auth/session`、`POST /auth/refresh` 取得，有效 15 分鐘。')
                 );
                 $openApi->components->addSecurityScheme(
                     ApiSecurity::REFRESH_COOKIE,

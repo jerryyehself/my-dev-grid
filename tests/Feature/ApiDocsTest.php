@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Route;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\TestCase;
@@ -82,11 +83,39 @@ class ApiDocsTest extends TestCase
             '/techniques/{technique}/broader/{broader}', '/techniques/{technique}/related/{related}',
             '/implementations', '/implementations/{implementation}',
             '/graph', '/graph/path',
-            '/user', '/auth/login', '/auth/logout', '/auth/refresh', '/auth/session',
+            '/user', '/auth/logout', '/auth/refresh', '/auth/session',
             '/article-sources', '/article-sources/import',
         ] as $path) {
             $this->assertArrayHasKey($path, $paths, "{$path} 應該在 OpenAPI 文件裡。");
         }
+    }
+
+    /**
+     * email＋密碼登入已停用（email-login.disabled 一律回 404，見 DisableEmailLogin），
+     * 打了也只會拿到 404 的端點不列進文件。從路由表找出所有掛著這個別名的 `api/` 路由，
+     * 之後再有路由掛上它、卻忘了排除，這裡會失敗。
+     */
+    #[TestDox('OpenAPI 文件不含已停用的 email 登入')]
+    public function test_document_excludes_disabled_email_login()
+    {
+        $disabled = collect(Route::getRoutes()->getRoutes())
+            ->filter(fn ($route) => str_starts_with($route->uri(), 'api/')
+                && in_array('email-login.disabled', $route->gatherMiddleware(), true))
+            ->map(fn ($route) => '/'.substr($route->uri(), strlen('api/')))
+            ->values()
+            ->all();
+
+        // 確認真的找到了，不是因為路由改名或別名改掉而空跑
+        $this->assertSame(['/auth/login'], $disabled);
+
+        $paths = $this->document()['paths'];
+        foreach ($disabled as $path) {
+            $this->assertArrayNotHasKey($path, $paths, "{$path} 已停用，不該出現在 OpenAPI 文件裡。");
+        }
+
+        // 文件說明與 bearer token 的說明也不再提到它
+        $document = json_encode($this->document(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $this->assertStringNotContainsString('/auth/login', $document);
     }
 
     /**

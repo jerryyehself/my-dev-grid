@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\AssignRequestId;
+use App\Http\Middleware\DisableEmailLogin;
 use App\Http\Middleware\EnsureFrontendOrigin;
 use App\Http\ProblemDetails;
 use App\Http\RefreshTokenCookie;
@@ -8,6 +9,7 @@ use App\Logging\SecurityLog;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Foundation\Http\Middleware\HandlePrecognitiveRequests;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -82,7 +84,17 @@ return Application::configure(basePath: dirname(__DIR__))
         // 會讀寫 refresh cookie 的端點要求 Origin＝FRONTEND_URL，見 EnsureFrontendOrigin。
         $middleware->alias([
             'frontend.origin' => EnsureFrontendOrigin::class,
+            'email-login.disabled' => DisableEmailLogin::class,
         ]);
+
+        // 停用 email＋密碼登入的 middleware 要比路由上其他 middleware 先跑（理由見 DisableEmailLogin）。
+        // 路由的 middleware 會依優先順序清單重排，寫在 throttle:login 前面不夠：throttle 在清單裡、
+        // 這個不在的話，throttle 會被移到它前面。放在清單最前面，它就排在 throttle、session、
+        // CSRF 之前。
+        $middleware->prependToPriorityList(
+            before: HandlePrecognitiveRequests::class,
+            prepend: DisableEmailLogin::class,
+        );
     })
     ->withExceptions(function (Exceptions $exceptions) {
         // API 的錯誤一律回 JSON，不看 Accept header（理由見 ProblemDetails::wanted）。

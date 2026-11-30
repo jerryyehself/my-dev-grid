@@ -61,7 +61,8 @@ return [
 
             - 讀取（`GET`）都是公開的，不需要登入。
             - 寫入（`POST`／`PUT`／`DELETE`）需要 Sanctum API token：`Authorization: Bearer <token>`。
-              token 由 `POST /auth/login` 取得，有效 15 分鐘，過期後用 `POST /auth/refresh` 以 refresh cookie 換發。
+              token 由 Google／LINE 登入取得（OAuth 回呼帶回的短效 token 以 `POST /auth/session` 換成正式的一組），
+              有效 15 分鐘，過期後用 `POST /auth/refresh` 以 refresh cookie 換發。
             - 寫入權限另外由伺服器端的 Policy 判斷，登入但沒有權限回 403。
 
             ## 錯誤格式
@@ -86,7 +87,7 @@ return [
 
             ## 頻率限制
 
-            每個 IP 每分鐘 60 次；登入每分鐘 5 次，refresh／session／logout 每分鐘 30 次。
+            每個 IP 每分鐘 60 次；refresh／session／logout 每分鐘 30 次。
             超過時回 429，`Retry-After` header 是幾秒後可以再試。
 
             ## 分頁
