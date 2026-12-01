@@ -2,7 +2,6 @@
 
 namespace App\Services;
 
-use App\Jobs\RefreshHomeGraphLayout;
 use App\Models\Documentation;
 use App\Models\DocumentationImplementationLink;
 use App\Models\DocumentationTechniqueLink;
@@ -19,30 +18,27 @@ use Illuminate\Database\Eloquent\Model;
  * 座標只依「公開圖」排：已公開的文件、技術、設為公開的實作（都不含已軟刪除的），以及兩端都在裡面的真實邊。
  * 這份清單不看這次請求有沒有登入，所以登入與否拿到的座標一樣；不在公開圖裡的節點沒有座標。
  *
- * 快取存上一份排成功的版面與它的指紋（公開節點 id、邊的兩端、排版參數的雜湊）。每次讀都重算指紋，
+ * 快取存上一份排成功的版面與它的指紋（公開節點 id、邊的兩端、排版版本與參數的雜湊）。每次讀都重算指紋，
  * 跟快取的不同才重新排版：資料怎麼被改的（後台、GitHub 同步、seeder、直接寫 DB）都會被發現，
- * 不用每個寫入路徑都記得通知。存檔後在回應送出之後先排一次（`refreshAfterResponse()`），
- * 讓下一個讀的人不用等，但它只是提早，不是保證。
+ * 不用每個寫入路徑都記得通知。另外兩個時機是提早算好，讓下一個讀的人不用等：
+ * 後台的寫入請求在送出回應前重算一次（`startRequest()`／`markChanged()`／`finishRequest()`），
+ * GitHub 同步指令結束時重算一次（`refresh()`）。
  *
- * 排版失敗時不寫進版面的快取，沿用上一份成功的（只留現在還在公開圖裡的節點），一份都沒有就回 null。
- * 同一個指紋失敗後 `RETRY_AFTER_SECONDS` 秒內不再試：還沒裝 Graphviz 的環境每個請求都會失敗，
- * 不擋的話每次讀都多開一次程式、多記一筆 error log。公開圖一變（指紋不同）就會立刻再試。
- * 兩個請求同時重算不加鎖：同一張圖排出來的結果一樣，後寫的蓋掉先寫的沒有差別。
+ * 寫入請求的重算刻意在送出回應之前做，不用 `afterResponse()` 或 `defer()`：Cloud Run 預設只在處理請求時
+ * 給 CPU，回應送出後的工作可能停在半路，還會被 `neato` 的時限判成逾時。代價是存檔的請求多花一次排版的時間。
+ *
+ * 排版失敗時不寫進快取，沿用上一份成功的（只留現在還在公開圖裡的節點），一份都沒有就回 null；
+ * 下一次讀會再試。兩個請求同時重算不加鎖：同一張圖排出來的結果一樣，後寫的蓋掉先寫的沒有差別。
  */
 final class HomeGraphLayoutCache
 {
     /** 上一份排成功的版面：`{fingerprint, width, height, positions}`。不設期限，指紋不同時才換掉。 */
     public const CACHE_KEY = 'home_graph:layout';
 
-    /** 最近一次排版失敗的指紋，`RETRY_AFTER_SECONDS` 秒後過期。 */
-    public const FAILED_KEY = 'home_graph:layout_failed';
-
-    public const RETRY_AFTER_SECONDS = 600;
-
     /**
-     * 寫入時要提早重算的 model。存檔、刪除（含軟刪除）、還原都會觸發 `saved` 或 `deleted`。
-     * 連結表大多經由 `belongsToMany::sync()`／`attach()` 寫入，不會觸發這些 model 的事件；
-     * 那些路徑靠讀的時候比對指紋補上。
+     * 寫入請求裡存檔或刪除時，要在送出回應前重算的 model。存檔、刪除（含軟刪除）、還原都會觸發 `saved` 或 `deleted`。
+     * 連結表大多經由 `belongsToMany::sync()`／`attach()` 寫入，不會觸發這些 model 的事件；同一個請求裡通常
+     * 也存了文件、技術或實作本身，沒有的話就靠讀的時候比對指紋補上。
      *
      * @var list<class-string<Model>>
      */
@@ -56,14 +52,8 @@ final class HomeGraphLayoutCache
         EntityRelation::class,
     ];
 
-    /** 指紋的格式版本：公開圖或快取值的定義改了（`HomeGraphLayout` 的常數以外）就加一，讓舊快取對不上。 */
-    private const FINGERPRINT_VERSION = 1;
-
-    /**
-     * 這個請求（或這次 artisan 指令）是不是已經排了回應後重算。排過就不再排：存了很多筆也只做一次，
-     * 而且回應後的 job 本身會比對指紋，不需要記著「排過之後又存了幾筆」。
-     */
-    private bool $refreshQueued = false;
+    /** 這個請求裡有沒有存過或刪過 `WATCHED_MODELS`。存了很多筆也只在最後重算一次。 */
+    private bool $changed = false;
 
     public function __construct(
         private readonly HomeGraphLayout $layout,
@@ -85,20 +75,15 @@ final class HomeGraphLayoutCache
             return $this->withoutFingerprint($cached);
         }
 
-        if ($this->cache->get(self::FAILED_KEY) !== $fingerprint) {
-            $layout = $this->layout->layout(
-                array_map(fn (string $id) => ['id' => $id, 'active' => true], $graph['nodes']),
-                array_map(fn (array $pair) => ['source' => $pair[0], 'target' => $pair[1]], $graph['edges']),
-            );
+        $layout = $this->layout->layout(
+            array_map(fn (string $id) => ['id' => $id, 'active' => true], $graph['nodes']),
+            array_map(fn (array $pair) => ['source' => $pair[0], 'target' => $pair[1]], $graph['edges']),
+        );
 
-            if ($layout !== null) {
-                $this->cache->forever(self::CACHE_KEY, ['fingerprint' => $fingerprint, ...$layout]);
-                $this->cache->forget(self::FAILED_KEY);
+        if ($layout !== null) {
+            $this->cache->forever(self::CACHE_KEY, ['fingerprint' => $fingerprint, ...$layout]);
 
-                return $layout;
-            }
-
-            $this->cache->put(self::FAILED_KEY, $fingerprint, self::RETRY_AFTER_SECONDS);
+            return $layout;
         }
 
         if ($cached === null) {
@@ -112,26 +97,36 @@ final class HomeGraphLayoutCache
         return $layout;
     }
 
-    /** 確認快取跟目前的公開圖一致，不一致就重算。給回應後的 job 與 GitHub 同步用。 */
+    /** 確認快取跟目前的公開圖一致，不一致就重算。給 GitHub 同步指令與寫入請求的結尾用。 */
     public function refresh(): void
     {
         $this->current();
     }
 
     /**
-     * 在回應送出之後重算一次。同一個請求裡存了很多筆，也只排一次（見 `$refreshQueued`）。
-     *
-     * 用 `afterResponse()` 而不是丟進 queue：正式環境沒有 queue worker，排進 queue 的 job 不會被執行。
-     * artisan 指令（seeder、GitHub 同步）結束時也會跑。
+     * 開始處理一個 HTTP 請求（路由對到時呼叫）。之前記下的變動不算：那些是請求以外的寫入（測試準備資料、
+     * 同一個程序裡先跑的指令），由讀的時候比對指紋處理，不該算到這個請求頭上。
      */
-    public function refreshAfterResponse(): void
+    public function startRequest(): void
     {
-        if ($this->refreshQueued) {
-            return;
-        }
-        $this->refreshQueued = true;
+        $this->changed = false;
+    }
 
-        RefreshHomeGraphLayout::dispatch()->afterResponse();
+    /** 圖的資料存檔或刪除了。 */
+    public function markChanged(): void
+    {
+        $this->changed = true;
+    }
+
+    /** 請求處理完、回應還沒送出時呼叫：這個請求改過圖的資料，就在這裡重算一次。 */
+    public function finishRequest(): void
+    {
+        $changed = $this->changed;
+        $this->changed = false;
+
+        if ($changed) {
+            $this->refresh();
+        }
     }
 
     /**
@@ -200,7 +195,7 @@ final class HomeGraphLayoutCache
     private function fingerprint(array $graph): string
     {
         return hash('sha256', json_encode([
-            self::FINGERPRINT_VERSION,
+            HomeGraphLayout::LAYOUT_VERSION,
             HomeGraphLayout::SEED,
             HomeGraphLayout::NODE_DIAMETER_INCH,
             $graph['nodes'],

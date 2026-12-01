@@ -55,11 +55,11 @@ class HomeGraphLayoutTest extends TestCase
     private function fakeNeato(string $output): void
     {
         $this->ran = [];
-        Process::fake(['*' => function (PendingProcess $process) use ($output) {
+        Process::fake(function (PendingProcess $process) use ($output) {
             $this->ran[] = $process;
 
             return Process::result($output);
-        }]);
+        });
     }
 
     /** 最後一次 `neato` 收到的 DOT。 */
@@ -224,7 +224,7 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('失敗時記一筆 error log 並回 null：$_dataName')]
     public function test_it_returns_null_and_logs_an_error_on_failure(callable $fake)
     {
-        Process::fake(['*' => $fake]);
+        Process::fake($fake);
         Log::spy();
 
         $layout = (new HomeGraphLayout)->layout([$this->node('a'), $this->node('b')], [$this->edge('a', 'b')]);
@@ -236,7 +236,7 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('失敗的 log 帶結束碼與 stderr 的前段')]
     public function test_the_failure_log_carries_exit_code_and_stderr()
     {
-        Process::fake(['*' => Process::result('', str_repeat('e', 600), 3)]);
+        Process::fake(fn () => Process::result('', str_repeat('e', 600), 3));
         Log::spy();
 
         (new HomeGraphLayout)->layout([$this->node('a')], []);

@@ -2,23 +2,28 @@
 
 namespace Tests\Feature;
 
-use App\Jobs\RefreshHomeGraphLayout;
 use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Relation;
 use App\Models\Technique;
 use App\Models\User;
+use App\Services\HomeGraphLayout;
 use App\Services\HomeGraphLayoutCache;
+use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Request;
 use Illuminate\Process\PendingProcess;
-use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
 use Laravel\Sanctum\Sanctum;
+use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
+use RuntimeException;
 use Symfony\Component\Process\Exception\ProcessStartFailedException;
 use Symfony\Component\Process\Process as SymfonyProcess;
 use Tests\TestCase;
@@ -26,7 +31,7 @@ use Tests\TestCase;
 /**
  * `GET /api/graph` 的首頁網路圖座標（`x`、`y`、`layout`）與它的快取。
  *
- * `neato` 一律用 Process 假物件：假的 `neato` 讀送進來的 DOT，依節點出現的順序給座標，
+ * `neato` 一律用 Process 假物件（`Tests\Concerns\FakesNeato`）：假的 `neato` 讀送進來的 DOT，依節點出現的順序給座標，
  * 所以任何一張圖都排得出來，也數得到被呼叫了幾次。真正的 Graphviz 輸出由 `HomeGraphLayoutTest` 管。
  */
 class HomeGraphLayoutCacheTest extends TestCase
@@ -36,34 +41,26 @@ class HomeGraphLayoutCacheTest extends TestCase
     /** 假的 `neato` 被呼叫的次數。 */
     private int $neatoRuns = 0;
 
-    /**
-     * 假的 `neato`：第 i 個節點放在 (10i + 0.5, 5i + 0.25)，外框 0,0,1000.5,500.75。換算成 y 向下後是 (10i + 0.5, 500.5 - 5i)。
-     * 都帶小數，JSON 解回來才會是 float（整數的 float 會被編成整數）。
-     */
+    /** 跟 `TestCase` 預設的假 `neato` 一樣的輸出（見 `FakesNeato::fakeNeatoOutput()`），多數被呼叫的次數。 */
     private function fakeWorkingNeato(): void
     {
         $this->neatoRuns = 0;
-        Process::fake(['*' => function (PendingProcess $process) {
+        Process::fake(function (PendingProcess $process) {
             $this->neatoRuns++;
-            preg_match_all('/^  "([^"]+)";$/m', (string) $process->input, $matches);
-            $objects = [];
-            foreach ($matches[1] as $i => $id) {
-                $objects[] = ['_gvid' => $i, 'name' => $id, 'pos' => (10 * $i + 0.5).','.(5 * $i + 0.25)];
-            }
 
-            return Process::result(json_encode(['name' => 'G', 'bb' => '0,0,1000.5,500.75', 'objects' => $objects]));
-        }]);
+            return Process::result(self::fakeNeatoOutput((string) $process->input));
+        });
     }
 
     /** 假的 `neato`：每次都非 0 結束。 */
     private function fakeBrokenNeato(): void
     {
         $this->neatoRuns = 0;
-        Process::fake(['*' => function () {
+        Process::fake(function () {
             $this->neatoRuns++;
 
             return Process::result('', 'neato: 模擬的錯誤', 1);
-        }]);
+        });
     }
 
     /**
@@ -214,38 +211,80 @@ class HomeGraphLayoutCacheTest extends TestCase
         }
     }
 
-    #[TestDox('後台存檔後，在回應送出後排一次重算')]
-    public function test_a_write_dispatches_a_refresh_after_the_response()
-    {
-        Bus::fake([RefreshHomeGraphLayout::class]);
-        $ids = $this->smallGraph();
-        Bus::assertDispatchedAfterResponseTimes(RefreshHomeGraphLayout::class, 1);
-
-        // 新的請求（新的 scoped 實例）存了兩筆，也只排一次
-        $this->app->forgetScopedInstances();
-        Sanctum::actingAs(User::factory()->create());
-        $implementation = Implementation::findOrFail((int) explode('-', $ids['visible'], 2)[1]);
-        $this->deleteJson("/api/implementations/{$implementation->id}")->assertOk();
-
-        Bus::assertDispatchedAfterResponseTimes(RefreshHomeGraphLayout::class, 2);
-        // 不排進 queue：正式環境沒有 queue worker
-        $this->assertTrue(Bus::dispatched(RefreshHomeGraphLayout::class)->isEmpty());
-        Bus::assertNotDispatchedSync(RefreshHomeGraphLayout::class);
-    }
-
-    #[TestDox('後台刪除一個實作後，不用等人讀，快取就已經換成新的公開圖')]
-    public function test_the_refresh_after_a_write_updates_the_cache_without_a_read()
+    #[TestDox('後台刪除一個實作時，送出回應前就把快取換成新的公開圖')]
+    public function test_a_write_request_recomputes_before_the_response_is_sent()
     {
         $ids = $this->smallGraph();
         $this->fakeWorkingNeato();
         $this->getJson('/api/graph')->assertOk();
         $this->assertArrayHasKey($ids['visible'], Cache::get(HomeGraphLayoutCache::CACHE_KEY)['positions']);
-
         Sanctum::actingAs(User::factory()->create());
-        $this->deleteJson('/api/implementations/'.explode('-', $ids['visible'], 2)[1])->assertOk();
 
+        // 直接交給 HTTP kernel、不呼叫 terminate()：回應送出後才做的事（terminating callback、defer()）都不會跑
+        $response = $this->app->make(HttpKernel::class)->handle(Request::create(
+            '/api/implementations/'.explode('-', $ids['visible'], 2)[1],
+            'DELETE',
+            server: ['HTTP_ACCEPT' => 'application/json'],
+        ));
+
+        $this->assertSame(200, $response->getStatusCode());
         $this->assertSame(2, $this->neatoRuns);
         $this->assertArrayNotHasKey($ids['visible'], Cache::get(HomeGraphLayoutCache::CACHE_KEY)['positions']);
+    }
+
+    #[TestDox('同一個請求存了好幾筆，也只重算一次')]
+    public function test_many_writes_in_one_request_recompute_once()
+    {
+        $this->smallGraph();
+        $this->fakeWorkingNeato();
+        $this->getJson('/api/graph')->assertOk();
+        $layouts = $this->app->make(HomeGraphLayoutCache::class);
+
+        // 只有存檔（saved），沒有刪除；刪除那一條由上面的 DELETE 請求測
+        $layouts->startRequest();
+        $techniques = Technique::factory()->count(3)->create();
+        $techniques[0]->update(['title' => '改過的標題']);
+        $layouts->finishRequest();
+
+        $this->assertSame(2, $this->neatoRuns);
+        $positions = Cache::get(HomeGraphLayoutCache::CACHE_KEY)['positions'];
+        foreach ($techniques as $technique) {
+            $this->assertArrayHasKey("technique-{$technique->id}", $positions);
+        }
+    }
+
+    #[TestDox('請求以外的寫入不算到下一個請求，留給讀圖的時候處理')]
+    public function test_writes_outside_a_request_are_left_to_the_next_read()
+    {
+        $this->smallGraph();
+        $this->fakeWorkingNeato();
+        $this->getJson('/api/graph')->assertOk();
+
+        // 像 seeder 或指令：不在 HTTP 請求裡
+        $technique = Technique::factory()->create();
+        $this->getJson('/api/relations')->assertOk();
+        $this->assertSame(1, $this->neatoRuns);
+
+        $this->getJson('/api/graph')->assertOk();
+        $this->assertSame(2, $this->neatoRuns);
+        $this->assertArrayHasKey("technique-{$technique->id}", Cache::get(HomeGraphLayoutCache::CACHE_KEY)['positions']);
+    }
+
+    #[TestDox('寫入請求結尾的重算出錯時，寫入照常回 200，錯誤記進 log')]
+    public function test_a_failing_refresh_does_not_fail_the_write()
+    {
+        $ids = $this->smallGraph();
+        Exceptions::fake();
+        $cache = Mockery::mock(Repository::class);
+        $cache->shouldReceive('get')->andThrow(new RuntimeException('模擬：快取壞了'));
+        $this->app->instance(HomeGraphLayoutCache::class, new HomeGraphLayoutCache(new HomeGraphLayout, $cache));
+        Sanctum::actingAs(User::factory()->create());
+        $implementationId = (int) explode('-', $ids['visible'], 2)[1];
+
+        $this->deleteJson("/api/implementations/{$implementationId}")->assertOk();
+
+        $this->assertSoftDeleted('implementations', ['id' => $implementationId]);
+        Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === '模擬：快取壞了');
     }
 
     #[TestDox('GitHub 同步指令結束時重算座標，新的實作有座標')]
@@ -282,9 +321,9 @@ class HomeGraphLayoutCacheTest extends TestCase
     public static function neatoFailures(): array
     {
         return [
-            '非 0 結束' => [fn () => Process::fake(['*' => Process::result('', 'neato: 模擬的錯誤', 1)])],
-            '沒有安裝 neato' => [fn () => Process::fake(['*' => fn () => throw new ProcessStartFailedException(new SymfonyProcess(['neato']), '模擬：找不到 neato')])],
-            '輸出不是 JSON' => [fn () => Process::fake(['*' => Process::result('not json')])],
+            '非 0 結束' => [fn () => Process::fake(fn () => Process::result('', 'neato: 模擬的錯誤', 1))],
+            '沒有安裝 neato' => [fn () => Process::fake(fn () => throw new ProcessStartFailedException(new SymfonyProcess(['neato']), '模擬：找不到 neato'))],
+            '輸出不是 JSON' => [fn () => Process::fake(fn () => Process::result('not json'))],
         ];
     }
 
@@ -307,34 +346,21 @@ class HomeGraphLayoutCacheTest extends TestCase
         }
         $this->assertNull(Cache::get(HomeGraphLayoutCache::CACHE_KEY));
 
-        // 修好之後（冷卻時間過了）就排得出來
-        $this->travel(HomeGraphLayoutCache::RETRY_AFTER_SECONDS + 1)->seconds();
+        // 修好之後，下一次讀就排得出來
         $this->fakeWorkingNeato();
         $this->assertSame(['width' => 1000.5, 'height' => 500.75], $this->getJson('/api/graph')->assertOk()->json('layout'));
     }
 
-    #[TestDox('同一張圖排失敗後，冷卻時間內不再呼叫 neato，圖一變就立刻再試')]
-    public function test_a_failed_graph_is_not_retried_until_the_cooldown_ends_or_the_graph_changes()
+    #[TestDox('排失敗後不記住失敗，下一次讀就再試')]
+    public function test_a_failed_layout_is_retried_on_the_next_read()
     {
-        $ids = $this->smallGraph();
+        $this->smallGraph();
         $this->fakeBrokenNeato();
 
         $this->getJson('/api/graph')->assertOk();
         $this->getJson('/api/graph')->assertOk();
-        $this->assertSame(1, $this->neatoRuns);
 
-        $this->travel(HomeGraphLayoutCache::RETRY_AFTER_SECONDS - 1)->seconds();
-        $this->getJson('/api/graph')->assertOk();
-        $this->assertSame(1, $this->neatoRuns);
-
-        $this->travel(2)->seconds();
-        $this->getJson('/api/graph')->assertOk();
         $this->assertSame(2, $this->neatoRuns);
-
-        // 公開圖變了（指紋不同）：不等冷卻
-        DB::table('implementations')->where('id', (int) explode('-', $ids['hidden'], 2)[1])->update(['is_visible' => true]);
-        $this->getJson('/api/graph')->assertOk();
-        $this->assertSame(3, $this->neatoRuns);
     }
 
     #[TestDox('排失敗時沿用上一份座標，新節點與不再公開的節點沒有座標')]

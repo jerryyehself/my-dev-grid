@@ -44,9 +44,10 @@ class GraphController extends Controller
      * 技術節點的 subtype 是所屬分類的名稱；deprecated、replaced_by 是技術的停用狀態與改用對象的節點 id，
      * 其他種類的節點一律 false、null。技術沒有草稿或不公開的狀態，登入與否看到的一樣。
      *
-     * x、y 與最外層的 layout 是首頁網路圖的座標與外框，來自 `HomeGraphLayoutCache`：一律依沒登入時的公開圖排，
-     * 登入時多出來的未公開文件與不公開實作不在裡面，x、y 是 null。排不出來時 layout 與所有 x、y 都是 null，
-     * 其他欄位照常回傳。
+     * x、y 與最外層的 layout 是首頁網路圖的座標與外框，一律依沒登入時看得到的公開圖排（已公開的文件、技術、
+     * 公開的實作與它們之間的邊），登入與否拿到的座標相同。未公開的文件（登入與否都會列出，active 為 false）
+     * 與登入時才看得到的不公開實作，x、y 是 null。排不出版面時沿用上一次排好的座標，之後才加入的節點 x、y 是 null；
+     * 從來沒有排好過時 layout 與所有 x、y 都是 null，其他欄位照常回傳。
      */
     // 回應是手動組的陣列，Scramble 推不出節點的欄位，在這裡寫明給 OpenAPI 文件用。
     #[Endpoint(
