@@ -137,10 +137,10 @@ final class HomeGraphLayout
         return implode("\n", $lines)."\n";
     }
 
-    /** DOT 的字串要用雙引號包起來，裡面的 `\` 與 `"` 要跳脫。 */
+    /** DOT 的字串要用雙引號包起來，裡面的 `"` 要跳脫；DOT 只認 `\"` 這個跳脫，`\` 照原樣留著。 */
     private function quote(string $id): string
     {
-        return '"'.str_replace(['\\', '"'], ['\\\\', '\\"'], $id).'"';
+        return '"'.str_replace('"', '\\"', $id).'"';
     }
 
     /**

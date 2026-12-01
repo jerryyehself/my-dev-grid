@@ -113,15 +113,15 @@ class HomeGraphLayoutTest extends TestCase
         $this->assertStringContainsString('"a" -- "b";', $dot);
     }
 
-    #[TestDox('節點 id 裡的引號與反斜線在 DOT 裡跳脫，不會跑出字串')]
+    #[TestDox('節點 id 裡的引號在 DOT 裡跳脫，不會跑出字串')]
     public function test_it_escapes_node_ids_in_dot()
     {
-        $this->fakeNeato($this->neatoOutput(['a"b\\c' => '1,1']));
+        $this->fakeNeato($this->neatoOutput(['a"b' => '1,1']));
 
-        $layout = (new HomeGraphLayout)->layout([$this->node('a"b\\c')], []);
+        $layout = (new HomeGraphLayout)->layout([$this->node('a"b')], []);
 
-        $this->assertStringContainsString('"a\\"b\\\\c";', $this->dotSentToNeato());
-        $this->assertSame(['a"b\\c'], array_keys($layout['positions']));
+        $this->assertStringContainsString('"a\\"b";', $this->dotSentToNeato());
+        $this->assertSame(['a"b'], array_keys($layout['positions']));
     }
 
     #[TestDox('未公開的節點與連到它們的邊不進 DOT，連到不存在的節點的邊也不進')]
