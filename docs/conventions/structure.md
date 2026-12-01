@@ -22,6 +22,7 @@
 | `app/Logging/`                       | 日誌格式、稽核紀錄                                            | `SecurityLog`、`AdminAudit`               |
 | `app/OpenApi/`                       | Scramble 推不出來、要手動補的文件設定                         | `ProblemDetailsResponses`                 |
 | `app/Console/Commands/`              | artisan 指令                                                  | `SyncGitHubRepos`                         |
+| `app/Jobs/`                          | 回應送出後才做的工作（`dispatch()->afterResponse()`）。正式環境沒有 queue worker，不實作 `ShouldQueue` | `RefreshHomeGraphLayout`                  |
 | `app/Traits/`                        | 跨層共用的 trait                                              | `SyncsPivotRelations`                     |
 | `config/`                            | 設定檔；同步用的對照表（不是資料庫資料）也放這裡              | `package_technologies.php`                |
 | `database/seeders/fixtures/`         | seeder 讀的固定資料（JSON、Markdown）                         | `github-repos-snapshot.json`              |

@@ -6,6 +6,7 @@ use App\Http\RefreshTokenCookie;
 use App\Logging\AdminAudit;
 use App\OpenApi\ApiSecurity;
 use App\OpenApi\ProblemDetailsResponses;
+use App\Services\HomeGraphLayoutCache;
 use Dedoc\Scramble\Scramble;
 use Dedoc\Scramble\Support\Generator\OpenApi;
 use Dedoc\Scramble\Support\Generator\SecurityScheme;
@@ -23,7 +24,8 @@ class AppServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        //
+        // 記著「這個請求已經排了一次回應後重算」，所以一個請求共用一個
+        $this->app->scoped(HomeGraphLayoutCache::class);
     }
 
     public function boot(): void
@@ -40,6 +42,12 @@ class AppServiceProvider extends ServiceProvider
         // 後台資料變更的稽核紀錄（authz_admin，issue #103），見 AdminAudit
         foreach (AdminAudit::MODELS as $model) {
             $model::observe(AdminAudit::class);
+        }
+
+        // 首頁網路圖的座標：圖的資料一存檔，回應送出後就先重算，見 HomeGraphLayoutCache
+        foreach (HomeGraphLayoutCache::WATCHED_MODELS as $model) {
+            $model::saved(fn () => $this->app->make(HomeGraphLayoutCache::class)->refreshAfterResponse());
+            $model::deleted(fn () => $this->app->make(HomeGraphLayoutCache::class)->refreshAfterResponse());
         }
 
         $this->configureApiDocs();
