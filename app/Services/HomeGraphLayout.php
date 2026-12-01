@@ -26,6 +26,13 @@ final class HomeGraphLayout
     /** `neato` 最多跑幾秒。Laravel 預設是 60 秒，卡住時會佔著 php-fpm worker 那麼久。 */
     public const TIMEOUT_SECONDS = 5;
 
+    /**
+     * 排版方式的版本。`dot()` 的屬性（`overlap`、節點形狀……）或 `parse()` 的換算改了就加一：
+     * `HomeGraphLayoutCache` 把它放進指紋，舊的座標才會被換掉，不用等圖的資料變動。
+     * `SEED`、`NODE_DIAMETER_INCH` 也在指紋裡，改它們不用另外加這個。
+     */
+    public const LAYOUT_VERSION = 1;
+
     /** `neato` 的亂數種子。固定它，同一張圖才會每次排出同一個結果。 */
     public const SEED = 157;
 

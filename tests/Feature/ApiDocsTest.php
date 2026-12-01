@@ -137,8 +137,9 @@ class ApiDocsTest extends TestCase
     {
         $schema = $this->document()['paths']['/graph']['get']['responses']['200']['content']['application/json']['schema'];
 
+        $this->assertSame(['nodes', 'edges', 'layout'], array_keys($schema['properties']));
         $node = $schema['properties']['nodes']['items'];
-        $this->assertSame(['id', 'type', 'label', 'created_at', 'added_at', 'updated_at', 'subtype', 'url', 'active', 'deprecated', 'replaced_by'], array_keys($node['properties']));
+        $this->assertSame(['id', 'type', 'label', 'created_at', 'added_at', 'updated_at', 'subtype', 'url', 'active', 'deprecated', 'replaced_by', 'x', 'y'], array_keys($node['properties']));
         $this->assertSame(
             ['source', 'target', 'predicate', 'label', 'relation_id', 'added_at', 'stale', 'predicate_deprecated', 'predicate_replaced_by'],
             array_keys($schema['properties']['edges']['items']['properties'])
