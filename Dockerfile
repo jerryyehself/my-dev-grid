@@ -18,11 +18,18 @@ FROM php:8.4-fpm-alpine AS app
 #                a single container per revision)
 #   gettext    - provides envsubst, used at startup to inject $PORT into the
 #                nginx config (Cloud Run assigns the listen port at runtime)
+#   graphviz   - provides `neato`, which App\Services\HomeGraphLayout runs to
+#                lay out the home page graph. Alpine has no slimmer package
+#                with just the layout engines, so this also pulls in cairo,
+#                pango, libX11 and a font as hard dependencies; the layout
+#                itself (fixed-size circles, empty labels, -Tjson0) needs none
+#                of them.
 RUN apk add --no-cache \
         nginx \
         supervisor \
         gettext \
-        postgresql-libs
+        postgresql-libs \
+        graphviz
 
 # Build-only dependencies for the PHP extensions below, removed after build.
 RUN apk add --no-cache --virtual .build-deps \
