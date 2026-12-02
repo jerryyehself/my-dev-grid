@@ -168,6 +168,31 @@ class HomeGraphLayoutTest extends TestCase
         ], $layout);
     }
 
+    #[TestDox('主圖太窄又有孤立節點欄時，拉寬主圖時扣掉欄寬，整個外框剛好 1.8')]
+    public function test_a_narrow_main_graph_is_stretched_wider_leaving_room_for_the_isolated_column()
+    {
+        $this->fakeNeato($this->neatoOutput(['a' => '0,0', 'b' => '100,100']));
+
+        $layout = (new HomeGraphLayout)->layout(
+            [$this->node('a'), $this->node('b'), $this->node('x')],
+            [$this->edge('a', 'b')],
+        );
+
+        // 主圖 128.8×128.8，加上一欄（57.6）是 186.4×128.8（1.45），太窄：
+        // 主圖橫向放大 (1.8 × 128.8 − 57.6 − 28.8) ÷ 100 = 1.4544 倍，主圖寬 174.24，加上欄寬是 231.84 = 1.8 × 128.8。
+        // 沒扣欄寬的話要放大 2.03 倍、被上限壓在 2 倍，外框會變成 286.4 寬
+        $this->assertSame([
+            'width' => 231.84,
+            'height' => 128.8,
+            'positions' => [
+                'a' => [14.4, 114.4],
+                'b' => [159.84, 14.4],
+                'x' => [203.04, 64.4],
+            ],
+        ], $layout);
+        $this->assertEqualsWithDelta(1.8, $layout['width'] / $layout['height'], 0.0001);
+    }
+
     #[TestDox('孤立節點很多時往右再開幾欄，每欄一樣多，都在外框裡')]
     public function test_many_isolated_nodes_wrap_into_more_columns()
     {
@@ -237,7 +262,7 @@ class HomeGraphLayoutTest extends TestCase
         );
 
         Process::assertNothingRan();
-        // 6 個：round(√(6 × 1.8)) = 3 欄、2 列，依 id 排序、一列一列放
+        // 6 個：ceil(√(6 ÷ 1.8)) = 2 列、ceil(6 ÷ 2) = 3 欄，依 id 排序、一列一列放
         $this->assertSame([
             'width' => 172.8,
             'height' => 115.2,
