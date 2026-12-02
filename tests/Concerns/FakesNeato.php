@@ -27,7 +27,8 @@ trait FakesNeato
 
     /**
      * 假的 `neato -Tjson0` 輸出：DOT 裡第 i 個節點放在 (10i + 0.5, 5i + 0.25)，外框 0,0,1000.5,500.75。
-     * 換算成 y 向下後是 (10i + 0.5, 500.5 - 5i)。都帶小數，JSON 解回來才會是 float（整數的 float 會被編成整數）。
+     * `HomeGraphLayout` 依節點中心重算外框、拉成目標寬高比，`bb` 只拿來檢查格式，所以最後的座標與外框不是這裡的數字。
+     * 都帶小數，JSON 解回來才會是 float（整數的 float 會被編成整數）。
      */
     protected static function fakeNeatoOutput(string $dot): string
     {
