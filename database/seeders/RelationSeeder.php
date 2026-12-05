@@ -427,6 +427,38 @@ class RelationSeeder extends Seeder
         $this->pairReverse($seeded['broader'], $seeded['narrower']);
         $this->pairReverse($seeded['related'], $seeded['related']);
 
+        // 文章引用的外部來源（2026-12-05 決定）：文章來源節列的每個網址建成一筆文件（單頁），
+        // 文章 references 那份文件；單頁另外 isPartOf 它所在網站的那一筆文件（整站）。兩對都借 DC Terms：
+        // https://www.dublincore.org/specifications/dublin-core/dcmi-terms/ 的 references／isReferencedBy、
+        // isPartOf／hasPart，專案已經用 dcterms 的 requires、isVersionOf 這幾個詞條。
+        //
+        // 主詞、受詞都是 Documentation，所以類號是 00（文件×文件，在這之前沒有人用）。照 requires／isRequiredBy
+        // 的先例：references 是這一組的基礎述詞，子類號 00，反向 10；isPartOf 是同一組裡意思不同的平輩，
+        // 接在後面用 20，反向 30。isPartOf 不是 references 的子述詞（一頁屬於某個網站，不蘊含它引用那個網站），
+        // 所以不掛 parent_class。邊只存正向（references、isPartOf），反向是反著讀時用的名稱。
+        // 放在最後面，既有述詞種出來的 id 不變。
+        $citationSeeds = [
+            // [子類號, 名稱, 說明]
+            ['00', 'references', 'DC Terms dcterms:references — "A related resource that is referenced, cited, or otherwise pointed to by the described resource." An article references a source listed in its sources section.'],
+            ['10', 'isReferencedBy', 'DC Terms dcterms:isReferencedBy — reverse of references.'],
+            ['20', 'isPartOf', 'DC Terms dcterms:isPartOf — "A related resource in which the described resource is physically or logically included." A cited page is part of the website it belongs to.'],
+            ['30', 'hasPart', 'DC Terms dcterms:hasPart — reverse of isPartOf.'],
+        ];
+        foreach ($citationSeeds as [$callNumber, $name, $note]) {
+            $seeded[$name] = $this->relation([
+                'subject_id' => $documentation->id,
+                'object_id' => $documentation->id,
+                'class_number' => '00',
+                'call_number' => $callNumber,
+                'name' => $name,
+                'note' => $note,
+                'source_vocabulary' => 'dcterms',
+                'source_term' => $name,
+            ]);
+        }
+        $this->pairReverse($seeded['references'], $seeded['isReferencedBy']);
+        $this->pairReverse($seeded['isPartOf'], $seeded['hasPart']);
+
         // $this->createRandomRelation($nonLeadScopes);
     }
 

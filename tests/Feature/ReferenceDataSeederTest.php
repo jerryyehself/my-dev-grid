@@ -50,7 +50,7 @@ class ReferenceDataSeederTest extends TestCase
         $this->deploySeed();
 
         $this->assertSame(17, Scope::count());
-        $this->assertSame(34, Relation::count());
+        $this->assertSame(38, Relation::count());
         // 不建帳號、不碰內容資料；唯一的技術節點是預設的 Claude Code
         $this->assertSame(0, User::count());
         $this->assertSame(0, Documentation::count());
@@ -66,10 +66,10 @@ class ReferenceDataSeederTest extends TestCase
         $this->deploySeed();
 
         $this->assertSame(17, Scope::count());
-        $this->assertSame(34, Relation::count());
+        $this->assertSame(38, Relation::count());
         $this->assertSame(1, Technique::count());
         $this->assertSame(17, Scope::withTrashed()->distinct()->count('name'));
-        $this->assertSame(34, Relation::withTrashed()->distinct()->count('name'));
+        $this->assertSame(38, Relation::withTrashed()->distinct()->count('name'));
     }
 
     #[TestDox('重跑部署 seed 不蓋掉後台改過的內容')]
@@ -135,7 +135,7 @@ class ReferenceDataSeederTest extends TestCase
         $this->assertSame('dcterms', $isVersionOf->source_vocabulary);
         // 原本就在的不動
         $this->assertSame($existingIds, Relation::whereNotIn('name', ['isVersionOf', 'hasVersion'])->orderBy('id')->pluck('id', 'name')->all());
-        $this->assertSame(34, Relation::count());
+        $this->assertSame(38, Relation::count());
     }
 
     #[TestDox('外部參考用的分類、兩組述詞與 Claude Code 技術節點會補進已有資料的資料庫')]
@@ -248,7 +248,82 @@ class ReferenceDataSeederTest extends TestCase
         $this->assertSame($existingRelationIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('id', 'name')->all());
         $this->assertSame($existingReverseIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('reverse_id', 'name')->all());
         $this->assertSame(17, Scope::count());
+        $this->assertSame(38, Relation::count());
+    }
+
+    #[TestDox('文章引文的 references／isReferencedBy、isPartOf／hasPart，位置、類號與反向是設計的樣子')]
+    public function test_citation_reference_data_has_the_designed_numbers()
+    {
+        $this->deploySeed();
+
+        // 名稱 => [類號＋子類號, 反向]；主詞、受詞都是 Documentation（類號 00，文件×文件）
+        $expected = [
+            'references' => ['0000', 'isReferencedBy'],
+            'isReferencedBy' => ['0010', 'references'],
+            'isPartOf' => ['0020', 'hasPart'],
+            'hasPart' => ['0030', 'isPartOf'],
+        ];
+        foreach ($expected as $name => [$number, $reverse]) {
+            $relation = Relation::where('name', $name)->firstOrFail();
+            $this->assertSame($number, $relation->class_number.$relation->call_number, "{$name} 的類號");
+            $this->assertSame('Documentation', Scope::find($relation->subject_id)->name, "{$name} 的主詞");
+            $this->assertSame('Documentation', Scope::find($relation->object_id)->name, "{$name} 的受詞");
+            $this->assertSame($reverse, Relation::find($relation->reverse_id)->name, "{$name} 的反向");
+            $this->assertSame('dcterms', $relation->source_vocabulary);
+            $this->assertSame($name, $relation->source_term);
+            $this->assertNull($relation->parent_class, "{$name} 不掛在其他述詞底下");
+        }
+
+        // 程式依名稱取用的兩條（文章引文要寫的正向）
+        $this->assertContains('references', Relation::SYSTEM_PREDICATES);
+        $this->assertContains('isPartOf', Relation::SYSTEM_PREDICATES);
+        // 不新增分類：被引用的單頁、整站、GitHub 程式庫用既有的 document、sourcesite、repository
+        $this->assertSame(17, Scope::count());
+    }
+
+    #[TestDox('文章引文的四條述詞會補進已有資料的資料庫，原本的不動；重跑不再多出')]
+    public function test_deploy_seed_adds_citation_reference_data_to_an_existing_database()
+    {
+        // 模擬這批預設資料加進 seeder 之前就存在的資料庫：先種一次，再把這批新的資料整批實體刪掉
+        $this->deploySeed();
+        $newRelations = ['references', 'isReferencedBy', 'isPartOf', 'hasPart'];
+        Relation::whereIn('name', $newRelations)->update(['reverse_id' => null]);
+        Relation::whereIn('name', $newRelations)->forceDelete();
         $this->assertSame(34, Relation::count());
+        $existingScopeIds = Scope::orderBy('id')->pluck('id', 'name')->all();
+        $existingRelationIds = Relation::orderBy('id')->pluck('id', 'name')->all();
+        $existingReverseIds = Relation::orderBy('id')->pluck('reverse_id', 'name')->all();
+
+        $this->deploySeed();
+        $this->deploySeed();
+
+        foreach ([['references', 'isReferencedBy'], ['isPartOf', 'hasPart']] as [$forward, $reverse]) {
+            $forwardRelation = Relation::where('name', $forward)->firstOrFail();
+            $reverseRelation = Relation::where('name', $reverse)->firstOrFail();
+            $this->assertSame($reverseRelation->id, $forwardRelation->reverse_id);
+            $this->assertSame($forwardRelation->id, $reverseRelation->reverse_id);
+        }
+        // 原本就在的不動，包括反向配對
+        $this->assertSame($existingScopeIds, Scope::orderBy('id')->pluck('id', 'name')->all());
+        $this->assertSame($existingRelationIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('id', 'name')->all());
+        $this->assertSame($existingReverseIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('reverse_id', 'name')->all());
+        $this->assertSame(38, Relation::count());
+        $this->assertSame(38, Relation::withTrashed()->distinct()->count('name'));
+    }
+
+    #[TestDox('重跑部署 seed 不把後台刪掉、取消配對的引文述詞建回來或配回去')]
+    public function test_deploy_seed_respects_admin_changes_to_citation_reference_data()
+    {
+        $this->deploySeed();
+        Relation::where('name', 'isPartOf')->first()->update(['reverse_id' => null]);
+        Relation::where('name', 'isReferencedBy')->first()->delete();
+
+        $this->deploySeed();
+
+        $this->assertNull(Relation::where('name', 'isPartOf')->value('reverse_id'));
+        $this->assertNull(Relation::where('name', 'hasPart')->value('reverse_id'));
+        $this->assertSame(0, Relation::where('name', 'isReferencedBy')->count());
+        $this->assertSame(1, Relation::withTrashed()->where('name', 'isReferencedBy')->count());
     }
 
     #[TestDox('重跑部署 seed 不把後台取消的 broader／related 反向關係配回去')]
