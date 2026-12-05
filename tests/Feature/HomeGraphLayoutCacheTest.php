@@ -38,6 +38,12 @@ class HomeGraphLayoutCacheTest extends TestCase
 {
     use RefreshDatabase;
 
+    /**
+     * `smallGraph()` 用假的 `neato` 排出來的外框。三個有邊的公開節點的中心散佈 20×10，加上兩邊各 14.4 是 48.8×38.8；
+     * 沒有邊的技術排在右邊一欄，一格 57.6×57.6 比主圖高，外框是 106.4×57.6。
+     */
+    private const SMALL_GRAPH_LAYOUT = ['width' => 106.4, 'height' => 57.6];
+
     /** 假的 `neato` 被呼叫的次數。 */
     private int $neatoRuns = 0;
 
@@ -121,7 +127,7 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertSame([null, null], $signedInCoordinates[$ids['hidden']]);
         $this->assertSame($guestCoordinates, array_diff_key($signedInCoordinates, [$ids['hidden'] => true]));
         $this->assertSame($guest['layout'], $signedIn['layout']);
-        $this->assertSame(['width' => 1000.5, 'height' => 500.75], $guest['layout']);
+        $this->assertSame(self::SMALL_GRAPH_LAYOUT, $guest['layout']);
 
         // 有座標的節點剛好是沒登入時 active 的節點
         $withCoordinates = array_keys(array_filter($guestCoordinates, fn (array $xy) => $xy[0] !== null));
@@ -305,16 +311,23 @@ class HomeGraphLayoutCacheTest extends TestCase
         ]);
         $this->fakeWorkingNeato();
         $this->getJson('/api/graph')->assertOk();
-        $this->assertSame(1, $this->neatoRuns);
+        $before = Cache::get(HomeGraphLayoutCache::CACHE_KEY);
+        // 預設資料只有技術、沒有邊：全部是孤立節點，排成格子，不用 neato
+        $this->assertSame(0, $this->neatoRuns);
+        $this->assertNotNull($before);
 
         $this->artisan('github:sync-repos')->assertSuccessful();
 
+        // 同步進來的實作連到 laravel 與 PHP，圖上有了邊，這次重算才呼叫 neato
         $implementation = Implementation::where('git_repo_id', 111)->firstOrFail();
-        $this->assertSame(2, $this->neatoRuns);
-        $this->assertArrayHasKey("implementation-{$implementation->id}", Cache::get(HomeGraphLayoutCache::CACHE_KEY)['positions']);
+        $this->assertSame(1, $this->neatoRuns);
+        $after = Cache::get(HomeGraphLayoutCache::CACHE_KEY);
+        $this->assertNotSame($before['fingerprint'], $after['fingerprint']);
+        $this->assertArrayHasKey("implementation-{$implementation->id}", $after['positions']);
         // 下一個讀的人直接用同步時排好的
         $this->getJson('/api/graph')->assertOk();
-        $this->assertSame(2, $this->neatoRuns);
+        $this->assertSame(1, $this->neatoRuns);
+        $this->assertSame($after, Cache::get(HomeGraphLayoutCache::CACHE_KEY));
     }
 
     /** @return array<string, array{0: callable(): void}> */
@@ -348,7 +361,7 @@ class HomeGraphLayoutCacheTest extends TestCase
 
         // 修好之後，下一次讀就排得出來
         $this->fakeWorkingNeato();
-        $this->assertSame(['width' => 1000.5, 'height' => 500.75], $this->getJson('/api/graph')->assertOk()->json('layout'));
+        $this->assertSame(self::SMALL_GRAPH_LAYOUT, $this->getJson('/api/graph')->assertOk()->json('layout'));
     }
 
     #[TestDox('排失敗後不記住失敗，下一次讀就再試')]
@@ -411,7 +424,7 @@ class HomeGraphLayoutCacheTest extends TestCase
         $layout = $this->getJson('/api/graph')->assertOk()->json('layout');
 
         $this->assertSame(1, $this->neatoRuns);
-        $this->assertSame(['width' => 1000.5, 'height' => 500.75], $layout);
+        $this->assertSame(self::SMALL_GRAPH_LAYOUT, $layout);
     }
 
     #[DataProvider('unusableCacheValues')]
