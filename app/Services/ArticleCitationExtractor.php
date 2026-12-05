@@ -7,7 +7,8 @@ namespace App\Services;
  *
  * 哪裡算引用：
  * - 只看標題（去掉 `{#id}` 之後）是「來源」或「參考文獻」的 H2，到下一個 H2 或 H1 為止，H3 以下的標題算在這一節裡。
- *   跟 `ArticleUnitSplitter` 的 `references` 單位同一個範圍，標題、程式碼區塊的判斷也直接用它的，兩邊不會各認各的。
+ *   標題、程式碼區塊的判斷直接用 `ArticleUnitSplitter` 的；範圍跟它的 `references` 單位只差在 H1：
+ *   拆段時 H1 不切段，這裡遇到 H1 就結束。標題清單（`SOURCE_HEADINGS`）跟它的 `REFERENCES_HEADINGS` 要一起改。
  *   「資料來源」「來源說明」這類只有部分相同的標題不算；文章裡沒有來源節就沒有引用。
  * - 來源節以外的網址（內文、示範用的網址）不算，作者明確標在來源節的才是引用。
  * - 圍欄程式碼區塊、行內程式碼、HTML 註解裡的網址不算；腳註定義（判斷方式見 `ArticleFootnotes`）也不算，
