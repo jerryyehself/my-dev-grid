@@ -432,6 +432,15 @@ final class ArticleCitationExtractor
     }
 
     /**
+     * 一個網址的去重鍵，規則跟 `extract()` 的 `key` 相同（存檔網址用裡面原網址的鍵）。
+     * 拿來跟資料庫裡既有文件的 `url` 比對；不是 http(s) 網址、解析不出來是 null。
+     */
+    public function keyFor(string $url): ?string
+    {
+        return $this->normalise(trim($url))['key'] ?? null;
+    }
+
+    /**
      * @return array{url: string, key: string, archived: bool}|null 不是 http(s) 網址、沒有網域、解析不出來是 null
      */
     private function normalise(string $url): ?array
