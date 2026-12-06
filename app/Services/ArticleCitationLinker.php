@@ -13,7 +13,8 @@ use LogicException;
 
 /**
  * 把文章來源節列的外部來源（`ArticleCitationExtractor`）建成文件，再用 `references` 從文章連過去。
- * 由文章匯入（`ArticleSourceService`）在新增、更新文章時呼叫，跟寫文章在同一個 transaction。
+ * 由文章匯入（`ArticleSourceService`）在新增、更新文章時呼叫，後台新增文章或改了內文時也呼叫
+ * （`DocumentationController`），跟寫文章在同一個 transaction；已經在站上的文章用 `articles:sync-citations` 回填。
  *
  * 每個網址對到一筆文件（單頁；不建網站那一層），依序找：
  * 1. `citation_key` 相同的文件，含已軟刪除的。已軟刪除的不復活也不另建（鍵有唯一索引），只回警告、不連。
@@ -30,10 +31,12 @@ use LogicException;
  * 邊（`entity_relations`，`entity_type = documentation`）只看（文章, 文件, 述詞）在不在，不分文章的版本：
  * 這次清單上有、還沒有邊的補上；這篇文章用 `references`（或沿改用解析後是它的舊述詞）連出去、
  * 這次清單上沒有的刪掉（`entity_relations` 沒有軟刪除）。被引用的文件不刪，就算已經沒有文章引用它。
+ * 補邊時同一篇文章的另一次同步搶先建了同一條邊，一樣撞唯一索引：包在 savepoint 裡，撞到就重查、當成已經有了。
  * 跟 `ArticleAboutLinker` 只增不刪不同：文件對文件的引用邊目前只有這裡會寫，來源節就是唯一的依據。
  *
  * 發布狀態：引文流程建的文件（`citation_key` 有值）至少有一篇已發布、沒刪除的文章引用它才是已發布，否則是草稿，
- * 只被草稿文章引用的來源不會出現在公開的讀取端點上。這次邊有變動或仍在清單上的文件都重算一次。
+ * 只被草稿文章引用的來源不會出現在公開的讀取端點上。這次邊有變動或仍在清單上的文件都重算一次；
+ * 文章本身發布、取消發布、刪除、還原時，由 `Documentation` 的 model 事件呼叫 `refreshCitedBy()` 重算它引用的文件。
  * 共用的既有文件（`citation_key` 是 NULL）不重算，維持原本的狀態。
  */
 final class ArticleCitationLinker
@@ -120,13 +123,9 @@ final class ArticleCitationLinker
         $attach = array_values(array_diff(array_keys($wanted), $existing));
         $detach = array_values(array_diff($existing, array_keys($wanted)));
 
+        $attached = 0;
         foreach ($attach as $documentId) {
-            EntityRelation::create([
-                'entity_type' => 'documentation',
-                'subject_id' => $article->id,
-                'object_id' => $documentId,
-                'relation_id' => $relation->id,
-            ]);
+            $attached += $this->attach($article->id, $documentId, $relation->id) ? 1 : 0;
         }
         if ($detach !== []) {
             EntityRelation::where('entity_type', 'documentation')
@@ -138,17 +137,78 @@ final class ArticleCitationLinker
 
         $this->refreshStatuses([...array_keys($wanted), ...$detach], $relationIds);
 
-        if ($attach !== [] || $detach !== [] || $created > 0) {
+        if ($attached > 0 || $detach !== [] || $created > 0) {
             // entity_relations 沒有 model 事件的稽核紀錄，這裡記筆數，不記網址與標題
             Log::info('文章引文：已同步。', [
                 'documentation_id' => $article->id,
                 'created_documents' => $created,
-                'attached' => count($attach),
+                'attached' => $attached,
                 'detached' => count($detach),
             ]);
         }
 
         return $warnings;
+    }
+
+    /**
+     * 重算這篇文章用引用述詞連過去的文件的發布狀態，邊不動。文章發布、取消發布、刪除、還原之後呼叫
+     * （`Documentation` 的 model 事件），規則跟 `sync()` 一樣（`refreshStatuses()`）。
+     *
+     * 沒有連出去的邊就直接結束，不查述詞：每次改任何文件的發布狀態都會走到這裡，大多數文件沒有引用邊。
+     * 述詞已棄用也照樣重算（邊還在，狀態要對）；找不到述詞時不動，跟 `sync()` 一樣。
+     */
+    public function refreshCitedBy(Documentation $article): void
+    {
+        $edges = EntityRelation::where('entity_type', 'documentation')
+            ->where('subject_id', $article->id)
+            ->get(['object_id', 'relation_id']);
+        if ($edges->isEmpty()) {
+            return;
+        }
+
+        $relation = Relation::resolveByName(self::PREDICATE);
+        if ($relation === null) {
+            return;
+        }
+        $relationIds = Relation::idsResolvingTo($relation->id);
+
+        $documentIds = $edges
+            ->filter(fn (EntityRelation $edge) => in_array((int) $edge->relation_id, $relationIds, true))
+            ->map(fn (EntityRelation $edge) => (int) $edge->object_id)
+            ->unique()
+            ->values()
+            ->all();
+
+        $this->refreshStatuses($documentIds, $relationIds);
+    }
+
+    /**
+     * 補一條引用邊。同一篇文章的另一次同步（例如後台存檔跟匯入同時進來）搶先建了同一條邊時會撞唯一索引：
+     * 包在 savepoint 裡，撞到只退回這一步再重查，外層的 transaction 照常可用（理由同 `resolve()` 新建文件那段）。
+     *
+     * @return bool 這次有沒有新建；重查到別人建的那條是 false
+     */
+    private function attach(int $articleId, int $documentId, int $relationId): bool
+    {
+        $edge = [
+            'entity_type' => 'documentation',
+            'subject_id' => $articleId,
+            'object_id' => $documentId,
+            'relation_id' => $relationId,
+        ];
+
+        try {
+            DB::transaction(fn () => EntityRelation::create($edge));
+        } catch (UniqueConstraintViolationException $e) {
+            if (! EntityRelation::where($edge)->exists()) {
+                // 不讓它以原本的型別往外丟：匯入把這個型別當成「同一篇文章剛被匯入過」，訊息會誤導人
+                throw new LogicException('建立引用邊時撞到唯一索引，但重查不到同一條邊。', previous: $e);
+            }
+
+            return false;
+        }
+
+        return true;
     }
 
     /**

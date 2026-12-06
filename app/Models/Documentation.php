@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\ArticleCitationLinker;
 use App\Traits\ResolvesPositiveIntegerRouteKeys;
 use Database\Factories\DocumentationFactory;
 use Illuminate\Database\Eloquent\Builder;
@@ -33,6 +34,25 @@ class Documentation extends Model
 
     /** 草稿。從文章來源 repo 匯入的新文章一律是草稿，發布要另外在編輯器做。 */
     public const STATUS_DRAFT = 0;
+
+    /**
+     * 文章引用的文件，發布狀態跟著引用它的文章走（至少一篇已發布、沒刪除的文章引用才公開，`ArticleCitationLinker`）。
+     * 文章的發布狀態改了、被刪除（含強制刪除）或還原，都要重算它引用的文件。放在 model 事件，
+     * 不管從後台 API、artisan 指令還是 tinker 改都算得到；漏一條路，取消發布的文章引用的來源就會一直公開。
+     *
+     * 用 query builder 整批改 `status`（`Documentation::whereKey()->update()`）不會觸發事件，不會重算。
+     * 新建的文件還沒有連出去的邊，不用算；內文改了要重建邊的情況由呼叫端呼叫 `ArticleCitationLinker::sync()`。
+     */
+    protected static function booted(): void
+    {
+        static::updated(function (Documentation $documentation) {
+            if ($documentation->wasChanged('status')) {
+                (new ArticleCitationLinker)->refreshCitedBy($documentation);
+            }
+        });
+        static::deleted(fn (Documentation $documentation) => (new ArticleCitationLinker)->refreshCitedBy($documentation));
+        static::restored(fn (Documentation $documentation) => (new ArticleCitationLinker)->refreshCitedBy($documentation));
+    }
 
     /**
      * 這次請求看不看得到草稿。
