@@ -62,7 +62,7 @@ class ArticleCitationExtractorTest extends TestCase
     }
 
     /**
-     * @return array<string, list<array{url: string, key: string, line: int}>>
+     * @return array<string, list<array{url: string, key: string, line: int, label: string|null}>>
      */
     private function allArticles(): array
     {
@@ -171,6 +171,35 @@ class ArticleCitationExtractorTest extends TestCase
         );
     }
 
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function commentHeadingProvider(): array
+    {
+        return [
+            '註解掉的來源節不算' => ["<!--\n## 來源\n\n- https://example.com/a\n-->\n", []],
+            '註解開頭的那一行就有標題樣子' => ["<!-- 舊版\n## 來源\n- https://example.com/a -->\n", []],
+            '縮排三格的註解開頭也算' => ["   <!--\n## 來源\n-->\n## 來源\n\n- https://example.com/b\n", ['https://example.com/b']],
+            '來源節裡註解掉的 H2 不會提早結束來源節' => ["## 來源\n\n- https://example.com/a\n\n<!--\n## 後記\n-->\n\n- https://example.com/b\n", ['https://example.com/a', 'https://example.com/b']],
+            '同一行就收尾的註解不影響下一行的標題' => ["<!-- 註解 -->\n## 來源\n\n- https://example.com/a\n", ['https://example.com/a']],
+            '沒收尾的註解一路到最後' => ["## 來源\n\n- https://example.com/a\n\n<!--\n## 後記\n\n- https://example.com/b\n", ['https://example.com/a']],
+            '註解收尾之後的標題照常算' => ["<!--\n## 來源\n-->\n\n## 來源\n\n- https://example.com/c\n", ['https://example.com/c']],
+            '行中間開始的註解不是 HTML 區塊，下一行的標題照常算' => ["前文 <!--\n## 來源\n\n- https://example.com/a\n", ['https://example.com/a']],
+            '程式碼區塊裡的 <!-- 不是註解開頭' => ["```\n<!--\n```\n## 來源\n\n- https://example.com/a\n", ['https://example.com/a']],
+            '四格縮排的 <!-- 不是註解開頭' => ["    <!--\n## 來源\n\n- https://example.com/a\n", ['https://example.com/a']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('commentHeadingProvider')]
+    #[TestDox('多行 HTML 註解裡的標題不算標題')]
+    public function test_headings_inside_html_comments_do_not_count(string $body, array $expected): void
+    {
+        $this->assertSame($expected, $this->urls($body));
+    }
+
     // ---- 程式碼、註解、腳註、圖片不算引用 ----
 
     /**
@@ -257,6 +286,10 @@ class ArticleCitationExtractorTest extends TestCase
             '角括號沒關上時不是連結，網址當裸網址' => ['[x](<https://example.com/a', ['https://example.com/a']],
             '標題沒關上時不是連結，網址當裸網址' => ['[x](https://example.com/p "標題)', ['https://example.com/p']],
             '連結跨行' => ["[說明\n文字](https://example.com/p)", ['https://example.com/p']],
+            '裸網址裡的 &amp; 還原成 &' => ['說明：https://example.com/p?a=1&amp;b=2', ['https://example.com/p?a=1&b=2']],
+            '裸網址結尾的 &amp; 不留下分號' => ['https://example.com/p?a=1&amp;', ['https://example.com/p?a=1&']],
+            '表格欄位裡的裸網址到 | 為止' => ["| 來源 | 網址 |\n| --- | --- |\n| 說明 | https://example.com/p|https://example.com/q |", ['https://example.com/p', 'https://example.com/q']],
+            '表格欄位裡的裸網址後面有空白' => ['| 說明 | https://example.com/p | 備註 |', ['https://example.com/p']],
         ];
     }
 
@@ -311,6 +344,53 @@ class ArticleCitationExtractorTest extends TestCase
         $this->assertSame([], $this->extractor()->extractAll("## 來源\n\n- https://example.com/\xC3\x28"));
     }
 
+    // ---- 說明（建文件時的標題） ----
+
+    /**
+     * @return array<string, array{string, list<string|null>}>
+     */
+    public static function labelProvider(): array
+    {
+        return [
+            '說明：網址' => ['- Chroma〈Context Rot〉：https://example.com/a', ['Chroma〈Context Rot〉']],
+            '半形冒號' => ['- NoLiMa: https://example.com/a', ['NoLiMa']],
+            '連結文字' => ['- [Public Suffix List](https://example.com/a)', ['Public Suffix List']],
+            '連結文字裡的行內程式碼留著' => ['- [`fetch` 說明](https://example.com/a)', ['`fetch` 說明']],
+            '連結文字跨行時空白收成一格' => ["- [說明\n  文字](https://example.com/a)", ['說明 文字']],
+            '一項兩個來源用全形分號隔開' => ['- Mem0論文：https://example.com/a ；Mem0文件：https://example.com/b', ['Mem0論文', 'Mem0文件']],
+            '連結後面接裸網址' => ['- [a](https://example.com/a) 另見：https://example.com/b', ['a', '另見']],
+            '數字清單' => ['1. Wilson（1999）：https://example.com/a', ['Wilson（1999）']],
+            '引用區塊裡的清單' => ['> - 說明：https://example.com/a', ['說明']],
+            '表格欄位' => ['| 規格 | https://example.com/a |', ['規格']],
+            '角括號自動連結' => ['- 說明：<https://example.com/a>', ['說明']],
+            '前面沒有文字' => ['- https://example.com/a', [null]],
+            '空的連結文字' => ['- [](https://example.com/a)', [null]],
+            '只有分隔符號' => ['- ：https://example.com/a', [null]],
+            '說明不跨行' => ["- 上一行的說明\n  https://example.com/a", [null]],
+            '說明裡的 HTML 註解不算' => ['- <!-- 舊 -->新說明：https://example.com/a', ['新說明']],
+        ];
+    }
+
+    /**
+     * @param  list<string|null>  $expected
+     */
+    #[DataProvider('labelProvider')]
+    #[TestDox('每個網址的說明')]
+    public function test_labels(string $content, array $expected): void
+    {
+        $this->assertSame($expected, array_column($this->extractor()->extract($this->inSources($content)), 'label'));
+    }
+
+    #[TestDox('10 篇已發布文章的每個引用都有說明')]
+    public function test_published_article_citations_have_labels(): void
+    {
+        foreach ($this->allArticles() as $name => $citations) {
+            foreach ($citations as $citation) {
+                $this->assertNotNull($citation['label'], "{$name} 第 {$citation['line']} 行沒有說明");
+            }
+        }
+    }
+
     // ---- 去重的鍵 ----
 
     /**
@@ -341,6 +421,9 @@ class ArticleCitationExtractorTest extends TestCase
             '查詢字串與 fragment 同時有' => ['https://example.com/a?id=3#top', 'example.com/a?id=3'],
             '拿掉 utm 參數' => ['https://example.com/p?utm_source=x&id=3&utm_medium=y', 'example.com/p?id=3'],
             '只有 utm 參數時連問號也拿掉' => ['https://example.com/p?utm_source=x', 'example.com/p'],
+            'utm 拿掉之後只剩空的參數時不留問號' => ['https://example.com/p?utm_source=x&', 'example.com/p'],
+            '只有問號與空的參數' => ['https://example.com/p?&', 'example.com/p'],
+            '空的參數不留下多的 &' => ['https://example.com/p?&id=3&&utm_medium=y&', 'example.com/p?id=3'],
             'utm 參數不分大小寫' => ['https://example.com/p?UTM_Source=x&id=3', 'example.com/p?id=3'],
             '只有開頭是 utm_ 才拿掉' => ['https://example.com/p?my_utm_source=x&utmx=1', 'example.com/p?my_utm_source=x&utmx=1'],
             '帳號密碼留在鍵裡，不會跟沒有帳號的撞在一起' => ['https://user:pw@example.com/a', 'user:pw@example.com/a'],
@@ -414,7 +497,7 @@ class ArticleCitationExtractorTest extends TestCase
         $archive = 'https://web.archive.org/web/20241207133228/https://www.example.com/a';
 
         $this->assertSame(
-            [['url' => $archive, 'key' => 'example.com/a', 'line' => 5]],
+            [['url' => $archive, 'key' => 'example.com/a', 'line' => 5, 'label' => '存檔']],
             $this->extractor()->extract($this->inSources("- 存檔：{$archive}")),
         );
     }
@@ -517,7 +600,7 @@ class ArticleCitationExtractorTest extends TestCase
         $wikipedia = array_values(array_filter($citations, fn (array $citation) => str_contains($citation['url'], 'wikipedia.org')));
 
         $this->assertSame(
-            [['url' => 'https://en.wikipedia.org/wiki/Isotype_(picture_language)', 'key' => 'en.wikipedia.org/wiki/Isotype_(picture_language)', 'line' => 105]],
+            [['url' => 'https://en.wikipedia.org/wiki/Isotype_(picture_language)', 'key' => 'en.wikipedia.org/wiki/Isotype_(picture_language)', 'line' => 105, 'label' => 'Isotype (picture language)（Wikipedia）']],
             $wikipedia,
         );
         $this->assertSame('https://doi.org/10.1145/800049.801816', $citations[0]['url']);

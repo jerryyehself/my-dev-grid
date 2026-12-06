@@ -59,7 +59,6 @@
 | `aboutProject`／`projectSubjectOf` | 文件 ↔ 實際執行（`documents`／`documentedBy`） | 文章談到某個專案，但不是它的文件 |
 | `influences`／`influencedBy` | 文件 ↔ 實際執行（`documents`／`documentedBy`） | 這份來源的規則、做法或概念已經寫進這個實作；還在計畫中的不連 |
 | `isBasisFor`／`isBasedOn` | 文件 ↔ 實際執行（`documents`／`documentedBy`） | 外部 repo（當成文件）是這個實作改作的基礎 |
-| `isPartOf`／`hasPart` | 文件 ↔ 文件（`references`／`isReferencedBy`） | 文章引用的單頁屬於它所在的網站（兩者都是文件） |
 | `assisted-by`／`assists` | 實際執行 ↔ 使用技術（`uses`／`usedBy`） | AI 只提供建議，不是直接產出或執行成品；與 `uses`／`usedBy` 並存，不是取代 |
 | `projectAbout`／`subjectOfProject` | 實際執行 ↔ 使用技術（`uses`／`usedBy`） | 專案在講某個技術，但程式裡沒有用到它的證據（只出現在 repo topics） |
 | `isVersionOf`／`hasVersion` | 使用技術 ↔ 使用技術（`requires`／`isRequiredBy`） | 某個版本（例如 Vue 3）是版本留空的那一筆（Vue）的一個版本 |

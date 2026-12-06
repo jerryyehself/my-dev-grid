@@ -47,8 +47,9 @@ use Illuminate\Validation\ValidationException;
  * 判斷不出先後（歷史改寫過、GitHub 查不到站上記的 commit）時，要帶上站上記的那個 commit 確認過才更新
  * （見 `unverifiedBase()`）。
  * 新增與更新時，另外依 front matter 的 `about_techniques`、`about_projects` 補上文章到技術與專案的連結
- * （規則見 `ArticleAboutLinker`），並把內文切成段落單位存進 `article_units`（`ArticleUnitSync`）；
- * 連結（`link`）只寫來源欄位，不讀內容，也就不建這些連結、不存段落單位。
+ * （規則見 `ArticleAboutLinker`），把內文切成段落單位存進 `article_units`（`ArticleUnitSync`），
+ * 並把來源節列的外部來源建成文件、從文章連過去（`ArticleCitationLinker`）；
+ * 連結（`link`）只寫來源欄位，不讀內容，也就不建這些連結、不存段落單位、不同步引文。
  * 來源欄位（`source_*`）不在 `$fillable` 裡，只有這裡用 `forceFill()` 寫。
  */
 final class ArticleSourceService
@@ -95,6 +96,7 @@ final class ArticleSourceService
         private readonly PublishSafetyScanner $scanner,
         private readonly ArticleAboutLinker $aboutLinker,
         private readonly ArticleUnitSync $unitSync,
+        private readonly ArticleCitationLinker $citationLinker,
     ) {}
 
     /**
@@ -336,6 +338,8 @@ final class ArticleSourceService
                 // 連結只新增、不刪除；警告跟內容掃描的警告放在一起回報
                 $warnings = [...$this->warnings($article), ...$this->aboutLinker->link($documentation, $article['about'])];
                 $this->unitSync->sync($documentation);
+                // 引文跟 about 不同：原稿拿掉一項來源，那條邊也會刪掉（見 ArticleCitationLinker）
+                $warnings = [...$warnings, ...$this->citationLinker->sync($documentation, $article['body_line'])];
             }
 
             $results[] = [
