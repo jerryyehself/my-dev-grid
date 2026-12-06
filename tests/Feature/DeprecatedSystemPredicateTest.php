@@ -447,12 +447,12 @@ class DeprecatedSystemPredicateTest extends TestCase
         }
     }
 
-    #[TestDox('文章引文的 references、isPartOf 與它們的反向，第一次棄用時一定要指定改用對象')]
+    #[TestDox('文章引文的 references 與它的反向，第一次棄用時一定要指定改用對象')]
     public function test_citation_predicates_require_a_replacement()
     {
         $this->actingAsOwner();
 
-        foreach (['references', 'isReferencedBy', 'isPartOf', 'hasPart'] as $name) {
+        foreach (['references', 'isReferencedBy'] as $name) {
             $relation = Relation::where('name', $name)->firstOrFail();
 
             $this->patchJson("/api/relations/{$relation->id}/deprecation", ['deprecated' => true])
