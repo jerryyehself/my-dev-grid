@@ -427,6 +427,35 @@ class RelationSeeder extends Seeder
         $this->pairReverse($seeded['broader'], $seeded['narrower']);
         $this->pairReverse($seeded['related'], $seeded['related']);
 
+        // 文章引用的外部來源（2026-12-05 決定）：文章來源節列的每個網址建成一筆文件（單頁），
+        // 文章 references 那份文件。借 DC Terms 的 references／isReferencedBy：
+        // https://www.dublincore.org/specifications/dublin-core/dcmi-terms/ ，專案已經用 dcterms 的
+        // requires、isVersionOf 這幾個詞條。
+        //
+        // 只建單頁、不建網站那一層的文件，所以沒有「單頁屬於網站」的述詞；之後要把同一個網站的單頁收合起來時再加。
+        //
+        // 主詞、受詞都是 Documentation，所以類號是 00（文件×文件，在這之前沒有人用）。照 requires／isRequiredBy
+        // 的先例：references 是這一組的基礎述詞，子類號 00，反向 10。邊只存正向（references），
+        // 反向是反著讀時用的名稱。放在最後面，既有述詞種出來的 id 不變。
+        $citationSeeds = [
+            // [子類號, 名稱, 說明]
+            ['00', 'references', 'DC Terms dcterms:references — "A related resource that is referenced, cited, or otherwise pointed to by the described resource." An article references a source listed in its sources section.'],
+            ['10', 'isReferencedBy', 'DC Terms dcterms:isReferencedBy — reverse of references.'],
+        ];
+        foreach ($citationSeeds as [$callNumber, $name, $note]) {
+            $seeded[$name] = $this->relation([
+                'subject_id' => $documentation->id,
+                'object_id' => $documentation->id,
+                'class_number' => '00',
+                'call_number' => $callNumber,
+                'name' => $name,
+                'note' => $note,
+                'source_vocabulary' => 'dcterms',
+                'source_term' => $name,
+            ]);
+        }
+        $this->pairReverse($seeded['references'], $seeded['isReferencedBy']);
+
         // $this->createRandomRelation($nonLeadScopes);
     }
 

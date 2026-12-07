@@ -6,7 +6,7 @@
 
 借鑑Linked Data三元組的觀念，將做side project或學習特定程式的過程記錄下來。
 
-![概念圖：Documentation（文件）、Technique（使用技術）、Implementation（實際執行）三個基礎類別，兩兩之間各有一對方向相反的箭頭，每支箭頭標示該方向的述詞：Documentation specs Technique、Technique specifiedBy Documentation，Documentation documents Implementation、Implementation documentedBy Documentation，Implementation uses Technique、Technique usedBy Implementation；Technique 另有 requires／isRequiredBy、Implementation 另有 descendantOf／ancestorOf 兩支指回自己的箭頭；子類與其他述詞列在下面 Scope、Relation 兩節的表格](https://github.com/jerryyehself/my-dev-grid/blob/main/docs/readme/er_model_concept.svg?raw=true)
+![概念圖：Documentation（文件）、Technique（使用技術）、Implementation（實際執行）三個基礎類別，兩兩之間各有一對方向相反的箭頭，每支箭頭標示該方向的述詞：Documentation specs Technique、Technique specifiedBy Documentation，Documentation documents Implementation、Implementation documentedBy Documentation，Implementation uses Technique、Technique usedBy Implementation；Documentation 另有 references／isReferencedBy、Technique 另有 requires／isRequiredBy、Implementation 另有 descendantOf／ancestorOf 兩支指回自己的箭頭；子類與其他述詞列在下面 Scope、Relation 兩節的表格](https://github.com/jerryyehself/my-dev-grid/blob/main/docs/readme/er_model_concept.svg?raw=true)
 
 圖上只畫三個基礎類別，以及類別之間的基礎關聯；每個類別底下的子類、每組關聯底下的子類型，列在下面 Scope、Relation 兩節的表格。
 
@@ -41,11 +41,12 @@
 
 ### Relation
 
-連接不同類別的關係為何。概念圖上的基礎關聯有五組，每組都是一對方向相反的述詞：
+連接不同類別的關係為何。概念圖上的基礎關聯有六組，每組都是一對方向相反的述詞：
 
 - 文件 ↔ 使用技術：`specs`／`specifiedBy`
 - 文件 ↔ 實際執行：`documents`／`documentedBy`
 - 實際執行 ↔ 使用技術：`uses`／`usedBy`
+- 文件 ↔ 文件：`references`／`isReferencedBy`
 - 使用技術 ↔ 使用技術：`requires`／`isRequiredBy`
 - 實際執行 ↔ 實際執行：`descendantOf`／`ancestorOf`
 
@@ -67,7 +68,7 @@
 | `precedes`／`succeeds` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 依建立時間前後相接的同性質練習專案 |
 | `isBasedOnProject`／`isBasisForProject` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 建置產物與它的來源專案；跟 `descendantOf` 不同，後者是同一個譜系的前後代（含 fork） |
 
-文件 ↔ 文件目前沒有任何述詞，所以概念圖上 Documentation 沒有指回自己的箭頭。
+文件 ↔ 文件的 `references`／`isReferencedBy` 是文章與它來源節裡列的外部來源：文章 `references` 被引用的那一頁。
 
 述詞一旦被任何一筆邊用到（反向述詞被用到也算），主詞、受詞、名稱、類號、子類號與上層述詞就鎖定為唯讀；自己被邊用到的述詞也不能刪除，要改標為棄用。
 
