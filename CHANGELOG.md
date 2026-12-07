@@ -4,6 +4,24 @@
 
 格式依循 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號依循[語意化版本](https://semver.org/lang/zh-TW/)。後端與前端（[`my-dev-grid-front`](https://github.com/jerryyehself/my-dev-grid-front)）各自獨立編版號。`v1.0.0` 是網站正式公開（移除 Cloudflare Access）的那一版，在那之前的內部版本都視為預發行，不逐版列出。
 
+## [1.6.0] - 2026-12-07
+
+### 新增
+
+- `GET /api/graph` 的節點多 `x`、`y`（座標，單位 pt），最上層多 `layout`（`width`、`height`）：由後端用 Graphviz `neato` 排版，登入與否位置相同，只有登入才看得到的節點 `x`／`y` 為 `null`。結果存在既有的 Laravel 快取，不新增資料表；後台寫入的請求、每日 GitHub 同步結束後、讀取時發現公開圖變了，都會重算。排版失敗時 API 照回 200，沿用上一次成功的座標，沒有的話 `layout` 與座標為 `null`（#255、#256）。
+- 正式映像檔安裝 Graphviz，供首頁圖排版使用（#257）。
+- 新增 `ArticleCitationExtractor`：從文章原稿的「來源」或「參考文獻」節抽出被引用的外部網址，回傳原網址、正規化後的去重鍵與行號。這一版還沒接進匯入流程，網站行為不變（#259）。
+- 新增開發用腳本 `scripts/migration-schema-diff.sh`，在本機看單支 migration 前後的結構差異；只允許在 `local`、`testing` 環境執行（#247）。
+
+### 變更
+
+- 停用 email／密碼登入：`POST /api/auth/login` 與 `POST /auth/login` 一律回 404（跟路由不存在相同），擋在登入次數限制之前；controller 與限流設定保留。Google／LINE 登入、token 更新與登出不受影響。API 文件不再列出 email 登入（#252）。
+- CI：各 workflow 的 `actions/checkout` 加 `persist-credentials: false`，新增 `workflow-lint`（actionlint、zizmor）檢查（#253）。
+- 部署 workflow：migrate、seed、同步三個 Cloud Run Job 補上 `APP_NAME`，讓快取前綴跟網站服務一致（#256）。
+- 升級 `symfony/http-foundation`、`http-kernel`、`routing`、`mailer`，修正相依套件公告（#251）。
+- 升級 `laravel/framework` 13.43.0 → 13.45.0，修補 GHSA-c25c-x5r7-2v5m；`app/` 沒有用到受影響的驗證規則（#260）。
+- 文件：`docs/release.md` 上線時機改成每週一次（#254）。
+
 ## [1.5.0] - 2026-11-26
 
 ### 新增
@@ -229,6 +247,7 @@ GitHub 同步
 - CORS 只放行前端網址，refresh、session、登出只接受 `Origin` 等於前端網址的請求（commit `38b9e19`, #70, #85）。
 - 升級 `league/commonmark` 至 2.10.3，修正兩個安全公告（#86）。
 
+[1.6.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.6.0
 [1.5.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.5.0
 [1.4.1]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.4.1
 [1.4.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.4.0
