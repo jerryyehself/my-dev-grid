@@ -172,7 +172,7 @@ class SaveReposDataService
         'spring' => ['https://spring.io/docs', 'Spring'],
         'php' => ['https://www.php.net/docs.php', 'PHP: Documentation'],
         'javascript' => ['https://developer.mozilla.org/en-US/docs/Web/JavaScript', 'JavaScript | MDN'],
-        'typescript' => ['https://www.typescriptlang.org/docs/', 'TypeScript: The starting point for learning TypeScript'],
+        'typescript' => ['https://www.typescriptlang.org/docs/', 'TypeScript'],
         'python' => ['https://docs.python.org/3/', 'Python documentation'],
         'ruby' => ['https://www.ruby-lang.org/en/documentation/', 'Documentation | Ruby'],
         'java' => ['https://docs.oracle.com/en/java/', 'Java Documentation'],
