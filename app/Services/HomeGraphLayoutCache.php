@@ -18,21 +18,20 @@ use Illuminate\Database\Eloquent\Model;
  * 座標只依「公開圖」排：已公開的文件、技術、設為公開的實作（都不含已軟刪除的），以及兩端都在裡面的真實邊。
  * 這份清單不看這次請求有沒有登入，所以登入與否拿到的座標一樣；不在公開圖裡的節點沒有座標。
  *
- * 快取存上一份排成功的版面與它的指紋（公開節點 id、邊的兩端、排版版本與參數的雜湊）。每次讀都重算指紋，
+ * 快取存上一份排好的版面與它的指紋（公開節點 id、邊的兩端、排版版本與參數的雜湊）。每次讀都重算指紋，
  * 跟快取的不同才重新排版：資料怎麼被改的（後台、GitHub 同步、seeder、直接寫 DB）都會被發現，
  * 不用每個寫入路徑都記得通知。另外兩個時機是提早算好，讓下一個讀的人不用等：
  * 後台的寫入請求在送出回應前重算一次（`startRequest()`／`markChanged()`／`finishRequest()`），
  * GitHub 同步指令結束時重算一次（`refresh()`）。
  *
  * 寫入請求的重算刻意在送出回應之前做，不用 `afterResponse()` 或 `defer()`：Cloud Run 預設只在處理請求時
- * 給 CPU，回應送出後的工作可能停在半路，還會被 `neato` 的時限判成逾時。代價是存檔的請求多花一次排版的時間。
+ * 給 CPU，回應送出後的工作可能停在半路。代價是存檔的請求多花一次排版的時間。
  *
- * 排版失敗時不寫進快取，沿用上一份成功的（只留現在還在公開圖裡的節點），一份都沒有就回 null；
- * 下一次讀會再試。兩個請求同時重算不加鎖：同一張圖排出來的結果一樣，後寫的蓋掉先寫的沒有差別。
+ * 兩個請求同時重算不加鎖：同一張圖排出來的結果一樣，後寫的蓋掉先寫的沒有差別。
  */
 final class HomeGraphLayoutCache
 {
-    /** 上一份排成功的版面：`{fingerprint, width, height, positions}`。不設期限，指紋不同時才換掉。 */
+    /** 上一份排好的版面：`{fingerprint, width, height, center, rings, positions}`。不設期限，指紋不同時才換掉。 */
     public const CACHE_KEY = 'home_graph:layout';
 
     /**
@@ -61,11 +60,11 @@ final class HomeGraphLayoutCache
     ) {}
 
     /**
-     * 目前的版面，必要時先重算。單位 pt，原點在左上角、y 向下。沒有任何一份排成功的版面時回 null。
+     * 目前的版面，必要時先重算。單位 pt，原點在左上角、y 向下，形狀見 `HomeGraphLayout::layout()`。
      *
-     * @return array{width: float, height: float, positions: array<string, array{0: float, 1: float}>}|null
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
-    public function current(): ?array
+    public function current(): array
     {
         $graph = $this->publicGraph();
         $fingerprint = $this->fingerprint($graph);
@@ -80,19 +79,7 @@ final class HomeGraphLayoutCache
             array_map(fn (array $pair) => ['source' => $pair[0], 'target' => $pair[1]], $graph['edges']),
         );
 
-        if ($layout !== null) {
-            $this->cache->forever(self::CACHE_KEY, ['fingerprint' => $fingerprint, ...$layout]);
-
-            return $layout;
-        }
-
-        if ($cached === null) {
-            return null;
-        }
-
-        // 沿用上一份：已經不在公開圖裡的節點（取消公開、刪除）不能帶著座標出現
-        $layout = $this->withoutFingerprint($cached);
-        $layout['positions'] = array_intersect_key($layout['positions'], array_flip($graph['nodes']));
+        $this->cache->forever(self::CACHE_KEY, ['fingerprint' => $fingerprint, ...$layout]);
 
         return $layout;
     }
@@ -195,9 +182,7 @@ final class HomeGraphLayoutCache
     private function fingerprint(array $graph): string
     {
         return hash('sha256', json_encode([
-            HomeGraphLayout::LAYOUT_VERSION,
-            HomeGraphLayout::SEED,
-            HomeGraphLayout::NODE_DIAMETER_INCH,
+            HomeGraphLayout::parameters(),
             $graph['nodes'],
             $graph['edges'],
         ], JSON_THROW_ON_ERROR));
@@ -206,7 +191,7 @@ final class HomeGraphLayoutCache
     /**
      * 快取裡的版面；沒有，或形狀不對（例如換了格式的舊值）就當作沒有。
      *
-     * @return array{fingerprint: string, width: float, height: float, positions: array<string, array{0: float, 1: float}>}|null
+     * @return array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}|null
      */
     private function cachedLayout(): ?array
     {
@@ -216,17 +201,25 @@ final class HomeGraphLayoutCache
             && is_string($cached['fingerprint'] ?? null)
             && is_float($cached['width'] ?? null)
             && is_float($cached['height'] ?? null)
+            && is_array($cached['center'] ?? null)
+            && is_array($cached['rings'] ?? null)
             && is_array($cached['positions'] ?? null);
 
         return $valid ? $cached : null;
     }
 
     /**
-     * @param  array{fingerprint: string, width: float, height: float, positions: array<string, array{0: float, 1: float}>}  $cached
-     * @return array{width: float, height: float, positions: array<string, array{0: float, 1: float}>}
+     * @param  array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}  $cached
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     private function withoutFingerprint(array $cached): array
     {
-        return ['width' => $cached['width'], 'height' => $cached['height'], 'positions' => $cached['positions']];
+        return [
+            'width' => $cached['width'],
+            'height' => $cached['height'],
+            'center' => $cached['center'],
+            'rings' => $cached['rings'],
+            'positions' => $cached['positions'],
+        ];
     }
 }

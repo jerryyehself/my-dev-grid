@@ -8,19 +8,25 @@ use App\Models\Relation;
 use App\Models\Technique;
 use App\Services\HomeGraphLayout;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Process\Exceptions\ProcessTimedOutException;
-use Illuminate\Process\PendingProcess;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Process;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
-use Symfony\Component\Process\Exception\ProcessStartFailedException;
-use Symfony\Component\Process\Process as SymfonyProcess;
 use Tests\TestCase;
 
+/**
+ * `HomeGraphLayout` 的同心圓排版：直接餵節點與邊，驗證算出來的座標，不經過快取。
+ *
+ * 座標都換算回「相對圓心的半徑與角度」再比對，所以測試不依賴外框大小；角度的算法
+ * 跟排版一樣：0 在右邊、順時針增加（y 向下），第 0 格在正上方（-π/2）。
+ */
 class HomeGraphLayoutTest extends TestCase
 {
     use RefreshDatabase;
+
+    /** 浮點數比對的容許誤差：座標四捨五入到小數 2 位，換算回角度後的誤差遠小於這個值。 */
+    private const DELTA = 0.01;
+
+    /** 座標四捨五入到小數 2 位、邊長最多約 1000 pt，方向判斷（外積）的誤差不會超過這個值。 */
+    private const COLLINEAR = 20.0;
 
     /** @return array{id: string, active: bool} */
     private function node(string $id, bool $active = true): array
@@ -35,221 +41,428 @@ class HomeGraphLayoutTest extends TestCase
     }
 
     /**
-     * 假的 `neato -Tjson0` 輸出：每個節點一筆，座標是 Graphviz 的（原點左下、y 向上）。
+     * 每種節點各 n 個：`implementation-1` … `implementation-n`，以此類推。
      *
-     * @param  array<string, string>  $pos  節點 id => "x,y"
+     * @param  array<string, int>  $counts  種類 => 個數
+     * @return list<array{id: string, active: bool}>
      */
-    private function neatoOutput(array $pos, string $bb = '0,0,200,100'): string
+    private function nodes(array $counts): array
     {
-        return json_encode([
-            'name' => 'G',
-            'bb' => $bb,
-            'objects' => collect($pos)->map(fn (string $p, string $id) => ['_gvid' => 0, 'name' => $id, 'pos' => $p])->values()->all(),
-        ]);
+        $nodes = [];
+        foreach ($counts as $type => $count) {
+            for ($i = 1; $i <= $count; $i++) {
+                $nodes[] = $this->node("{$type}-{$i}");
+            }
+        }
+
+        return $nodes;
     }
 
-    /** @var list<PendingProcess> 假的 `neato` 依序收到的呼叫 */
-    private array $ran = [];
-
-    /** 讓每次呼叫 `neato` 都回這個輸出，並記下收到的呼叫（Process 假物件只留得住第一筆的內容）。 */
-    private function fakeNeato(string $output): void
+    /**
+     * 某一種節點的座標，換算成相對圓心的半徑與角度（弧度，依角度由小到大排序）。
+     *
+     * @param  array<string, mixed>  $layout
+     * @return list<array{id: string, r: float, angle: float}>
+     */
+    private function polar(array $layout, string $type): array
     {
-        $this->ran = [];
-        Process::fake(function (PendingProcess $process) use ($output) {
-            $this->ran[] = $process;
+        $points = [];
+        foreach ($layout['positions'] as $id => [$x, $y]) {
+            if (str_starts_with($id, "{$type}-")) {
+                $dx = $x - $layout['center']['x'];
+                $dy = $y - $layout['center']['y'];
+                $points[] = ['id' => $id, 'r' => hypot($dx, $dy), 'angle' => atan2($dy, $dx)];
+            }
+        }
+        usort($points, fn (array $a, array $b) => $a['angle'] <=> $b['angle']);
 
-            return Process::result($output);
-        });
+        return $points;
     }
 
-    /** 最後一次 `neato` 收到的 DOT。 */
-    private function dotSentToNeato(): string
+    /** 兩個角度相差多少，0 到 π。 */
+    private function angleBetween(float $a, float $b): float
     {
-        $this->assertNotEmpty($this->ran, 'neato 沒有被呼叫');
+        $diff = abs(fmod($a - $b, 2 * M_PI));
 
-        return end($this->ran)->input;
+        return $diff > M_PI ? 2 * M_PI - $diff : $diff;
     }
 
-    #[TestDox('座標平移到原點、y 翻成向下，每個節點都有一筆')]
-    public function test_it_translates_graphviz_coordinates_to_svg_coordinates()
+    /**
+     * 邊交叉數，獨立於被測程式再算一次：兩條邊沒有共用端點、線段真的穿過彼此才算。
+     * 座標只有小數 2 位，剛好共線的情況（一條邊的端點落在另一條邊上）會有誤差，所以方向判斷小於 `COLLINEAR` 的當作共線。
+     *
+     * @param  array<string, array{0: float, 1: float}>  $positions
+     * @param  list<array{source: string, target: string}>  $edges
+     */
+    private function crossings(array $positions, array $edges): int
     {
-        // 外框不從 0,0 開始，才看得出平移；y 是從 bb 上緣往下量
-        $this->fakeNeato($this->neatoOutput([
-            'technique-1' => '60,70',
-            'technique-2' => '30,110',
-            'documentation-3' => '210,20',
-        ], '10,20,210,120'));
+        $cross = function (array $p, array $q, array $r) {
+            $value = ($q[0] - $p[0]) * ($r[1] - $p[1]) - ($q[1] - $p[1]) * ($r[0] - $p[0]);
 
+            return abs($value) < self::COLLINEAR ? 0 : $value;
+        };
+        // 同一對節點的重複邊畫出來是同一條線，只算一次
+        $unique = [];
+        foreach ($edges as $edge) {
+            $pair = [$edge['source'], $edge['target']];
+            sort($pair);
+            $unique[implode("\0", $pair)] = $edge;
+        }
+        $edges = array_values($unique);
+        $count = 0;
+        for ($i = 0; $i < count($edges); $i++) {
+            for ($j = $i + 1; $j < count($edges); $j++) {
+                [$a, $b, $c, $d] = [$edges[$i]['source'], $edges[$i]['target'], $edges[$j]['source'], $edges[$j]['target']];
+                if (count(array_unique([$a, $b, $c, $d])) < 4) {
+                    continue;
+                }
+                [$pa, $pb, $pc, $pd] = [$positions[$a], $positions[$b], $positions[$c], $positions[$d]];
+                if ($cross($pa, $pb, $pc) * $cross($pa, $pb, $pd) < 0 && $cross($pc, $pd, $pa) * $cross($pc, $pd, $pb) < 0) {
+                    $count++;
+                }
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * 沒有排序優化時的座標：每一圈依 id 的自然順序放進格位。用來比較「排過的結果不比起點差」。
+     *
+     * @param  array<string, mixed>  $layout
+     * @return array<string, array{0: float, 1: float}>
+     */
+    private function initialPositions(array $layout): array
+    {
+        $positions = [];
+        foreach ($layout['rings'] as $k => $ring) {
+            $ids = array_column($this->polar($layout, $ring['type']), 'id');
+            natsort($ids);
+            $ids = array_values($ids);
+            $n = count($ids);
+            $step = 2 * M_PI / $n;
+            $start = -M_PI / 2 + ($k === 1 ? $step / 2 : 0.0);
+            foreach ($ids as $i => $id) {
+                $angle = $start + $i * $step;
+                $positions[$id] = [$ring['r'] * cos($angle), $ring['r'] * sin($angle)];
+            }
+        }
+
+        return $positions;
+    }
+
+    #[TestDox('三圈由內到外是實作、技術、文件，每個節點落在自己種類的那一圈上')]
+    public function test_each_node_type_sits_on_its_own_ring()
+    {
         $layout = (new HomeGraphLayout)->layout(
-            [$this->node('technique-1'), $this->node('technique-2'), $this->node('documentation-3')],
-            [$this->edge('technique-1', 'technique-2')],
+            $this->nodes(['documentation' => 3, 'technique' => 4, 'implementation' => 2]),
+            [$this->edge('implementation-1', 'technique-1'), $this->edge('technique-1', 'documentation-1')],
         );
 
-        $this->assertSame([
-            'width' => 200.0,
-            'height' => 100.0,
-            'positions' => [
-                'technique-1' => [50.0, 50.0],
-                'technique-2' => [20.0, 10.0],
-                'documentation-3' => [200.0, 100.0],
-            ],
-        ], $layout);
+        $this->assertSame(['implementation', 'technique', 'documentation'], array_column($layout['rings'], 'type'));
+        $this->assertSame([110.0, 300.0, 470.0], array_column($layout['rings'], 'r'));
+        $this->assertCount(9, $layout['positions']);
+        foreach ($layout['rings'] as $ring) {
+            foreach ($this->polar($layout, $ring['type']) as $point) {
+                $this->assertEqualsWithDelta($ring['r'], $point['r'], self::DELTA, $point['id']);
+            }
+        }
     }
 
-    #[TestDox('用 neato -Tjson0、固定參數與 5 秒時限，DOT 由 stdin 送入')]
-    public function test_it_runs_neato_with_fixed_parameters_and_a_timeout()
+    #[TestDox('外框是正方形、剛好包住最外圈加邊距，圓心在正中央，座標都在外框裡')]
+    public function test_the_bounding_box_wraps_the_outer_ring_around_the_centre()
     {
-        $this->fakeNeato($this->neatoOutput(['a' => '1,1', 'b' => '2,2']));
+        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 3, 'technique' => 3, 'documentation' => 3]), []);
 
-        (new HomeGraphLayout)->layout([$this->node('a'), $this->node('b')], [$this->edge('a', 'b')]);
-
-        $this->assertCount(1, $this->ran);
-        $this->assertSame(['neato', '-Tjson0'], $this->ran[0]->command);
-        $this->assertSame(5, $this->ran[0]->timeout);
-        $dot = $this->dotSentToNeato();
-        $this->assertStringContainsString('overlap=vpsc', $dot);
-        $this->assertStringContainsString('start=157', $dot);
-        $this->assertStringContainsString('fixedsize=true', $dot);
-        $this->assertStringContainsString('"a" -- "b";', $dot);
+        $half = 470 + HomeGraphLayout::PADDING;
+        $this->assertSame(2 * $half, $layout['width']);
+        $this->assertSame(2 * $half, $layout['height']);
+        $this->assertSame(['x' => $half, 'y' => $half], $layout['center']);
+        foreach ($layout['positions'] as $id => [$x, $y]) {
+            $this->assertGreaterThanOrEqual(HomeGraphLayout::PADDING, $x, $id);
+            $this->assertLessThanOrEqual($layout['width'] - HomeGraphLayout::PADDING, $x, $id);
+            $this->assertGreaterThanOrEqual(HomeGraphLayout::PADDING, $y, $id);
+            $this->assertLessThanOrEqual($layout['height'] - HomeGraphLayout::PADDING, $y, $id);
+        }
     }
 
-    #[TestDox('節點 id 裡的引號在 DOT 裡跳脫，不會跑出字串')]
-    public function test_it_escapes_node_ids_in_dot()
+    /** @return array<string, array{0: array<string, int>}> */
+    public static function ringSizes(): array
     {
-        $this->fakeNeato($this->neatoOutput(['a"b' => '1,1']));
-
-        $layout = (new HomeGraphLayout)->layout([$this->node('a"b')], []);
-
-        $this->assertStringContainsString('"a\\"b";', $this->dotSentToNeato());
-        $this->assertSame(['a"b'], array_keys($layout['positions']));
-    }
-
-    #[TestDox('未公開的節點與連到它們的邊不進 DOT，連到不存在的節點的邊也不進')]
-    public function test_it_leaves_unpublished_nodes_and_their_edges_out_of_the_dot()
-    {
-        $this->fakeNeato($this->neatoOutput(['technique-1' => '1,1', 'documentation-1' => '2,2']));
-
-        $layout = (new HomeGraphLayout)->layout(
-            [
-                $this->node('technique-1'),
-                $this->node('documentation-1'),
-                $this->node('documentation-2', active: false),
-                ['id' => 'documentation-3'], // 沒有 active 欄位：當作不公開
-            ],
-            [
-                $this->edge('technique-1', 'documentation-1'),
-                $this->edge('documentation-2', 'technique-1'),
-                $this->edge('technique-1', 'documentation-2'),
-                $this->edge('technique-1', 'documentation-3'),
-                $this->edge('technique-1', 'technique-99'),
-            ],
-        );
-
-        $dot = $this->dotSentToNeato();
-        $this->assertStringNotContainsString('documentation-2', $dot);
-        $this->assertStringNotContainsString('documentation-3', $dot);
-        $this->assertStringNotContainsString('technique-99', $dot);
-        $this->assertSame(1, substr_count($dot, ' -- '));
-        $this->assertSame(['technique-1', 'documentation-1'], array_keys($layout['positions']));
-    }
-
-    #[TestDox('輸入順序、邊的方向與重複的邊不影響送給 neato 的 DOT')]
-    public function test_the_dot_does_not_depend_on_input_order()
-    {
-        $nodes = [$this->node('c'), $this->node('a'), $this->node('b'), $this->node('a')];
-        $edges = [$this->edge('c', 'a'), $this->edge('a', 'b')];
-        $shuffledNodes = [$this->node('b'), $this->node('a'), $this->node('c')];
-        $shuffledEdges = [$this->edge('b', 'a'), $this->edge('a', 'c'), $this->edge('c', 'a')];
-        $output = $this->neatoOutput(['a' => '1,1', 'b' => '2,2', 'c' => '3,3']);
-
-        $this->fakeNeato($output);
-        $first = (new HomeGraphLayout)->layout($nodes, $edges);
-        $firstDot = $this->dotSentToNeato();
-
-        $this->fakeNeato($output);
-        $second = (new HomeGraphLayout)->layout($shuffledNodes, $shuffledEdges);
-
-        $this->assertSame($firstDot, $this->dotSentToNeato());
-        $this->assertSame($first, $second);
-    }
-
-    #[TestDox('沒有任何公開節點時不啟動 neato，回空的版面')]
-    public function test_it_does_not_run_neato_for_an_empty_graph()
-    {
-        Process::fake();
-
-        $layout = (new HomeGraphLayout)->layout([$this->node('documentation-1', active: false)], []);
-
-        $this->assertSame(['width' => 0.0, 'height' => 0.0, 'positions' => []], $layout);
-        Process::assertNothingRan();
-    }
-
-    /** @return array<string, array{0: callable(): mixed}> */
-    public static function failures(): array
-    {
-        $ok = fn (array $overrides = []) => json_encode(array_merge([
-            'bb' => '0,0,200,100',
-            'objects' => [['name' => 'a', 'pos' => '1,1'], ['name' => 'b', 'pos' => '2,2']],
-        ], $overrides));
-
         return [
-            '非 0 結束' => [fn () => Process::result('', 'neato: syntax error', 1)],
-            '找不到程式（shell 回 127）' => [fn () => Process::result('', 'sh: 1: exec: neato: not found', 127)],
-            '被訊號終止（結束碼 137）' => [fn () => Process::result('', '', 137)],
-            '超過時限' => [fn () => throw new ProcessTimedOutException(
-                new \Symfony\Component\Process\Exception\ProcessTimedOutException(new SymfonyProcess(['neato']), 1),
-                Process::result(),
-            )],
-            '程式啟動不了' => [fn () => throw new ProcessStartFailedException(new SymfonyProcess(['neato']), 'proc_open failed')],
-            '輸出是空的' => [fn () => Process::result('')],
-            '輸出不是 JSON' => [fn () => Process::result('graph G {}')],
-            '輸出是 JSON 但不是物件' => [fn () => Process::result('"x"')],
-            '沒有 bb' => [fn () => Process::result(json_encode(['objects' => [['name' => 'a', 'pos' => '1,1']]]))],
-            'bb 少一個數字' => [fn () => Process::result($ok(['bb' => '0,0,200']))],
-            'bb 不是數字' => [fn () => Process::result($ok(['bb' => '0,0,wide,100']))],
-            'bb 是 NAN' => [fn () => Process::result($ok(['bb' => '0,0,NAN,100']))],
-            'bb 寬度是 0' => [fn () => Process::result($ok(['bb' => '0,0,0,100']))],
-            'bb 高度是負的' => [fn () => Process::result($ok(['bb' => '0,100,200,0']))],
-            '沒有 objects' => [fn () => Process::result(json_encode(['bb' => '0,0,200,100']))],
-            '少一個節點' => [fn () => Process::result($ok(['objects' => [['name' => 'a', 'pos' => '1,1']]]))],
-            '多一個節點' => [fn () => Process::result($ok(['objects' => [['name' => 'a', 'pos' => '1,1'], ['name' => 'b', 'pos' => '2,2'], ['name' => 'z', 'pos' => '3,3']]]))],
-            '節點名稱重複' => [fn () => Process::result($ok(['objects' => [['name' => 'a', 'pos' => '1,1'], ['name' => 'a', 'pos' => '2,2']]]))],
-            '節點沒有 pos' => [fn () => Process::result($ok(['objects' => [['name' => 'a'], ['name' => 'b', 'pos' => '2,2']]]))],
-            '節點 pos 不是兩個數字' => [fn () => Process::result($ok(['objects' => [['name' => 'a', 'pos' => '1,1,1'], ['name' => 'b', 'pos' => '2,2']]]))],
-            '節點 pos 不是數字' => [fn () => Process::result($ok(['objects' => [['name' => 'a', 'pos' => 'x,1'], ['name' => 'b', 'pos' => '2,2']]]))],
+            '各一個' => [['implementation' => 1, 'technique' => 1, 'documentation' => 1]],
+            '兩個' => [['implementation' => 2, 'technique' => 2, 'documentation' => 2]],
+            '三個（奇數）' => [['implementation' => 3, 'technique' => 3, 'documentation' => 3]],
+            '約是正式資料的量' => [['implementation' => 15, 'technique' => 35, 'documentation' => 10]],
+            '技術特別多' => [['implementation' => 4, 'technique' => 80, 'documentation' => 4]],
         ];
     }
 
-    #[DataProvider('failures')]
-    #[TestDox('失敗時記一筆 error log 並回 null：$_dataName')]
-    public function test_it_returns_null_and_logs_an_error_on_failure(callable $fake)
+    /** @param  array<string, int>  $counts */
+    #[DataProvider('ringSizes')]
+    #[TestDox('每一圈的節點角度等距，技術那一圈比實作與文件多轉半格：$_dataName')]
+    public function test_nodes_are_equally_spaced_and_the_technique_ring_is_offset_half_a_step(array $counts)
     {
-        Process::fake($fake);
-        Log::spy();
+        $layout = (new HomeGraphLayout)->layout($this->nodes($counts), []);
 
-        $layout = (new HomeGraphLayout)->layout([$this->node('a'), $this->node('b')], [$this->edge('a', 'b')]);
+        foreach ($counts as $type => $n) {
+            $step = 2 * M_PI / $n;
+            $start = -M_PI / 2 + ($type === 'technique' ? $step / 2 : 0.0);
+            // 期待的格位角度，兩邊都換到 [-π, π) 比對
+            $expected = [];
+            for ($i = 0; $i < $n; $i++) {
+                $expected[] = atan2(sin($start + $i * $step), cos($start + $i * $step));
+            }
+            sort($expected);
 
-        $this->assertNull($layout);
-        Log::shouldHaveReceived('error')->once();
+            $actual = array_column($this->polar($layout, $type), 'angle');
+            $this->assertCount($n, $actual, $type);
+            foreach ($expected as $i => $angle) {
+                $this->assertEqualsWithDelta($angle, $actual[$i], self::DELTA, "{$type} #{$i}");
+            }
+        }
     }
 
-    #[TestDox('失敗的 log 帶結束碼與 stderr 的前段')]
-    public function test_the_failure_log_carries_exit_code_and_stderr()
+    /** @return array<string, array{0: array<string, int>}> */
+    public static function crowdedRings(): array
     {
-        Process::fake(fn () => Process::result('', str_repeat('e', 600), 3));
-        Log::spy();
+        return [
+            '正式資料的量：實作 16、技術 35' => [['implementation' => 16, 'technique' => 35, 'documentation' => 10]],
+            '實作很多，技術圈被往外推' => [['implementation' => 60, 'technique' => 5, 'documentation' => 5]],
+            '三圈都很擠' => [['implementation' => 40, 'technique' => 90, 'documentation' => 120]],
+        ];
+    }
 
-        (new HomeGraphLayout)->layout([$this->node('a')], []);
+    /** @param  array<string, int>  $counts */
+    #[DataProvider('crowdedRings')]
+    #[TestDox('節點多時放大半徑：同圈相鄰節點的距離不小於下限，相鄰兩圈的半徑差不小於下限：$_dataName')]
+    public function test_radii_grow_so_neighbours_do_not_overlap(array $counts)
+    {
+        $layout = (new HomeGraphLayout)->layout($this->nodes($counts), []);
 
-        Log::shouldHaveReceived('error')->once()->withArgs(
-            fn (string $message, array $context) => str_contains($message, '非 0 結束')
-                && $context['exit_code'] === 3
-                && $context['stderr'] === str_repeat('e', 500),
+        foreach ($layout['rings'] as $k => $ring) {
+            $this->assertGreaterThanOrEqual(HomeGraphLayout::BASE_RADII[$k], $ring['r'], $ring['type']);
+            if ($k > 0) {
+                $this->assertGreaterThanOrEqual($layout['rings'][$k - 1]['r'] + HomeGraphLayout::MIN_RING_GAP - self::DELTA, $ring['r'], $ring['type']);
+            }
+
+            $points = $this->polar($layout, $ring['type']);
+            $n = count($points);
+            for ($i = 0; $i < $n; $i++) {
+                $next = $points[($i + 1) % $n];
+                $chord = hypot(
+                    $layout['positions'][$points[$i]['id']][0] - $layout['positions'][$next['id']][0],
+                    $layout['positions'][$points[$i]['id']][1] - $layout['positions'][$next['id']][1],
+                );
+                $this->assertGreaterThanOrEqual(HomeGraphLayout::MIN_NODE_PITCH - self::DELTA, $chord, "{$ring['type']} {$points[$i]['id']}");
+                $this->assertGreaterThan(HomeGraphLayout::NODE_DIAMETER, $chord);
+            }
+        }
+        // 外框跟著最外圈放大
+        $this->assertEqualsWithDelta(2 * (end($layout['rings'])['r'] + HomeGraphLayout::PADDING), $layout['width'], 0.02);
+    }
+
+    #[TestDox('少數節點時半徑維持起始值，不會為了擠不下以外的理由放大')]
+    public function test_radii_stay_at_the_base_values_when_there_is_room()
+    {
+        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 10, 'technique' => 20, 'documentation' => 10]), []);
+
+        // 10 個節點、半徑 110：相鄰距離 2·110·sin(18°) = 68 ≥ 60；20 個、半徑 300：94 ≥ 60
+        $this->assertSame([110.0, 300.0, 470.0], array_column($layout['rings'], 'r'));
+    }
+
+    #[TestDox('沒有節點的那一圈不排，剩下的圈照順序用起始半徑，錯開半格的是剩下的第二圈')]
+    public function test_an_empty_ring_is_skipped()
+    {
+        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 4, 'documentation' => 4]), []);
+
+        $this->assertSame([['type' => 'implementation', 'r' => 110.0], ['type' => 'documentation', 'r' => 300.0]], $layout['rings']);
+        $this->assertCount(8, $layout['positions']);
+        $this->assertSame(2 * (300 + HomeGraphLayout::PADDING), $layout['width']);
+        // 剩下的第二圈（文件）錯開半格：第 0 格在 -π/2 + π/4
+        $angles = array_column($this->polar($layout, 'documentation'), 'angle');
+        $this->assertEqualsWithDelta(-M_PI / 2 + M_PI / 4 - 2 * M_PI / 4, $angles[0], self::DELTA);
+
+        foreach ([['technique'], ['implementation'], ['documentation']] as [$only]) {
+            $layout = (new HomeGraphLayout)->layout($this->nodes([$only => 3]), []);
+            $this->assertSame([['type' => $only, 'r' => 110.0]], $layout['rings'], $only);
+        }
+    }
+
+    #[TestDox('沒有任何公開節點時，外框是 0×0、沒有圈、沒有座標')]
+    public function test_it_returns_an_empty_layout_when_nothing_is_public()
+    {
+        $layout = (new HomeGraphLayout)->layout(
+            [$this->node('documentation-1', active: false), $this->node('mystery-1')],
+            [$this->edge('documentation-1', 'mystery-1')],
+        );
+
+        $this->assertSame(['width' => 0.0, 'height' => 0.0, 'center' => ['x' => 0.0, 'y' => 0.0], 'rings' => [], 'positions' => []], $layout);
+        $this->assertSame($layout, (new HomeGraphLayout)->layout([], []));
+    }
+
+    #[TestDox('未公開的節點、沒有 active 欄位、種類不認得的節點都不排，連到它們的邊也不影響其他節點')]
+    public function test_unpublished_and_unknown_nodes_are_left_out()
+    {
+        $nodes = [
+            ...$this->nodes(['implementation' => 2, 'technique' => 2, 'documentation' => 2]),
+            $this->node('documentation-7', active: false),
+            ['id' => 'documentation-8'], // 沒有 active 欄位：當作不公開
+            ['id' => 'documentation-9', 'active' => 1], // 不是 true：當作不公開
+            $this->node('topic-1'), // 種類不在三圈裡
+            $this->node('nodash'),
+            ['id' => 5, 'active' => true],
+            ['active' => true],
+        ];
+        $edges = [
+            $this->edge('implementation-1', 'technique-1'),
+            $this->edge('documentation-7', 'technique-1'),
+            $this->edge('technique-2', 'documentation-8'),
+            $this->edge('technique-2', 'topic-1'),
+            $this->edge('technique-2', 'technique-99'),
+            ['source' => 'technique-1'],
+            $this->edge('technique-1', 'technique-1'),
+        ];
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+        $withoutThem = (new HomeGraphLayout)->layout(
+            $this->nodes(['implementation' => 2, 'technique' => 2, 'documentation' => 2]),
+            [$this->edge('implementation-1', 'technique-1')],
+        );
+
+        $this->assertEqualsCanonicalizing(
+            ['implementation-1', 'implementation-2', 'technique-1', 'technique-2', 'documentation-1', 'documentation-2'],
+            array_keys($layout['positions']),
+        );
+        $this->assertSame($withoutThem, $layout);
+    }
+
+    #[TestDox('輸入順序、邊的方向、重複的節點與邊不影響結果；同一份輸入跑兩次一樣')]
+    public function test_the_layout_does_not_depend_on_input_order()
+    {
+        mt_srand(7);
+        $nodes = $this->nodes(['implementation' => 12, 'technique' => 25, 'documentation' => 8]);
+        $edges = [];
+        for ($i = 0; $i < 70; $i++) {
+            $edges[] = $this->edge('technique-'.mt_rand(1, 25), mt_rand(0, 1) ? 'implementation-'.mt_rand(1, 12) : 'documentation-'.mt_rand(1, 8));
+        }
+
+        $first = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $shuffledNodes = $nodes;
+        $shuffledEdges = array_map(fn (array $e) => $this->edge($e['target'], $e['source']), $edges);
+        for ($round = 0; $round < 3; $round++) {
+            mt_srand(100 + $round);
+            shuffle($shuffledNodes);
+            shuffle($shuffledEdges);
+            $second = (new HomeGraphLayout)->layout(
+                [...$shuffledNodes, $shuffledNodes[0]],
+                [...$shuffledEdges, $shuffledEdges[0]],
+            );
+            $this->assertSame($first, $second, "洗牌第 {$round} 次");
+        }
+        $this->assertSame($first, (new HomeGraphLayout)->layout($nodes, $edges));
+    }
+
+    /**
+     * 固定種子的隨機小圖：實作 4、技術 6、文件 3，12 條邊都從技術連出去。
+     * `mt_rand` 的序列在同一個種子下是固定的，所以每次都是同一張圖。
+     *
+     * @return array{0: list<array{id: string, active: bool}>, 1: list<array{source: string, target: string}>}
+     */
+    private function randomGraph(int $seed): array
+    {
+        mt_srand($seed);
+        $edges = [];
+        for ($i = 0; $i < 12; $i++) {
+            $other = mt_rand(0, 2) ? 'implementation-'.mt_rand(1, 4) : 'documentation-'.mt_rand(1, 3);
+            $edges[] = $this->edge('technique-'.mt_rand(1, 6), $other);
+        }
+
+        return [$this->nodes(['implementation' => 4, 'technique' => 6, 'documentation' => 3]), $edges];
+    }
+
+    /**
+     * 每一張圖的上限是目前排出來的交叉數；起點的交叉數寫在後面，排完一定不比它多。
+     * 這幾張圖分別守住：圓周重心法的結果比起點好（253）、最後一輪比較差時要退回最好的那一輪（83、95、235、381）、
+     * 重心法停住後相鄰互換還能再減少交叉（17、95、381）。
+     *
+     * @return array<string, array{0: int, 1: int}>
+     */
+    public static function randomGraphs(): array
+    {
+        return [
+            '種子 17（起點 10 條）' => [17, 0],
+            '種子 83（起點 3 條，最後一輪 4 條）' => [83, 2],
+            '種子 95（起點 1 條，最後一輪 4 條）' => [95, 0],
+            '種子 235（起點 8 條，最後一輪 11 條）' => [235, 1],
+            '種子 253（起點 6 條）' => [253, 0],
+            '種子 381（起點 5 條，最後一輪 7 條）' => [381, 0],
+        ];
+    }
+
+    #[DataProvider('randomGraphs')]
+    #[TestDox('邊交叉數不比起點的排序多，也不超過目前排得出的結果：$_dataName')]
+    public function test_the_arrangement_never_has_more_crossings_than_the_initial_sort(int $seed, int $expectedAtMost)
+    {
+        [$nodes, $edges] = $this->randomGraph($seed);
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $initial = $this->crossings($this->initialPositions($layout), $edges);
+        $final = $this->crossings($layout['positions'], $edges);
+        $this->assertLessThanOrEqual($initial, $final);
+        $this->assertLessThanOrEqual($expectedAtMost, $final);
+    }
+
+    #[TestDox('一對一的邊照 id 排會全部交叉，排完一條都不交叉')]
+    public function test_a_reversed_matching_is_untangled()
+    {
+        // 實作 i 連技術 (13-i)
+        $nodes = $this->nodes(['implementation' => 12, 'technique' => 12]);
+        $edges = array_map(fn (int $i) => $this->edge("implementation-{$i}", 'technique-'.(13 - $i)), range(1, 12));
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $this->assertGreaterThan(0, $this->crossings($this->initialPositions($layout), $edges));
+        $this->assertSame(0, $this->crossings($layout['positions'], $edges));
+    }
+
+    #[TestDox('連到自己的邊不影響排版：每個節點都加一條，結果跟沒有的一樣')]
+    public function test_self_loops_are_ignored()
+    {
+        [$nodes, $edges] = $this->randomGraph(17);
+        $loops = array_map(fn (array $node) => $this->edge($node['id'], $node['id']), $nodes);
+
+        $this->assertSame(
+            (new HomeGraphLayout)->layout($nodes, $edges),
+            (new HomeGraphLayout)->layout($nodes, [...$edges, ...$loops]),
         );
     }
 
-    #[TestDox('只用 /api/graph（沒登入）的回應：未公開文件、不公開實作、已刪除的列與它們的邊都不進 DOT')]
-    public function test_the_guest_graph_response_keeps_hidden_and_deleted_rows_out_of_the_dot()
+    #[TestDox('沒有邊、只有一個節點的圈、兩個節點的圈都排得出來，邊不會讓排版出錯')]
+    public function test_degenerate_graphs_are_laid_out()
+    {
+        $cases = [
+            '沒有邊' => [$this->nodes(['implementation' => 5, 'technique' => 5]), []],
+            '一圈一個節點' => [$this->nodes(['implementation' => 1, 'technique' => 1, 'documentation' => 1]), [$this->edge('implementation-1', 'technique-1'), $this->edge('technique-1', 'documentation-1')]],
+            '兩個節點的圈' => [$this->nodes(['implementation' => 2, 'technique' => 2]), [$this->edge('implementation-1', 'technique-2'), $this->edge('implementation-2', 'technique-1')]],
+            '只有同一圈內的邊' => [$this->nodes(['technique' => 6]), [$this->edge('technique-1', 'technique-4'), $this->edge('technique-2', 'technique-5'), $this->edge('technique-3', 'technique-6')]],
+        ];
+
+        foreach ($cases as $name => [$nodes, $edges]) {
+            $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+            $this->assertCount(count($nodes), $layout['positions'], $name);
+            foreach ($layout['positions'] as $id => [$x, $y]) {
+                $this->assertIsFloat($x);
+                $this->assertIsFloat($y);
+                $this->assertFalse(is_nan($x) || is_nan($y), "{$name} {$id}");
+            }
+        }
+    }
+
+    #[TestDox('只用 /api/graph（沒登入）的回應：未公開文件、不公開實作、已刪除的列都沒有座標')]
+    public function test_the_guest_graph_response_keeps_hidden_and_deleted_rows_out_of_the_layout()
     {
         $published = Documentation::factory()->create(['status' => 1]);
         $draft = Documentation::factory()->create(['status' => 0]);
@@ -276,29 +489,14 @@ class HomeGraphLayoutTest extends TestCase
         $trashedImplementation->delete();
 
         $graph = $this->getJson('/api/graph')->assertOk()->json();
-        $this->fakeNeato($this->neatoOutput(
-            collect($graph['nodes'])->where('active', true)->pluck('id')->mapWithKeys(fn (string $id) => [$id => '1,1'])->all(),
-        ));
 
         $layout = (new HomeGraphLayout)->layout($graph['nodes'], $graph['edges']);
 
-        $dot = $this->dotSentToNeato();
         $kept = ["documentation-{$published->id}", "technique-{$technique->id}", "implementation-{$visibleImplementation->id}"];
-        $dropped = [
-            "documentation-{$draft->id}",
-            "documentation-{$trashedDocumentation->id}",
-            "technique-{$trashedTechnique->id}",
-            "implementation-{$hiddenImplementation->id}",
-            "implementation-{$trashedImplementation->id}",
-        ];
-        foreach ($kept as $id) {
-            $this->assertStringContainsString("\"{$id}\"", $dot);
-        }
-        foreach ($dropped as $id) {
-            $this->assertStringNotContainsString("\"{$id}\"", $dot);
-        }
-        // 剩下三個節點：文件–技術、文件–實作、技術–實作各一條
-        $this->assertSame(3, substr_count($dot, ' -- '));
         $this->assertEqualsCanonicalizing($kept, array_keys($layout['positions']));
+        $this->assertSame(['implementation', 'technique', 'documentation'], array_column($layout['rings'], 'type'));
+        // /api/graph 自己回的座標也是同一批節點
+        $withCoordinates = collect($graph['nodes'])->whereNotNull('x')->pluck('id')->all();
+        $this->assertEqualsCanonicalizing($kept, $withCoordinates);
     }
 }
