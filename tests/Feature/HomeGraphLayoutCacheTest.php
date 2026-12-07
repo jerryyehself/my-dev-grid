@@ -143,7 +143,8 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertNull($nodes[$citationId]['y']);
         $this->assertNotNull($nodes[$officialId]['x']);
         $this->assertNotNull($nodes[$ids['published']]['x']);
-        // 外圈只算沒有 citation_key 的兩篇文件；中圈是兩個技術（含沒有邊的那個，分類都不是 packagetool）與一個實作
+        // 排版只算沒有 citation_key 的文件：關係數 2 的是公開的文件、技術、實作（彼此都有邊，在 middle，第一圈）；
+        // 沒有邊的技術與另一篇文件關係數是 0（在 outer）。引文文件連到技術的邊不算，技術的關係數仍是 2
         $coordinates = $this->coordinates($graph);
         $onRing = fn (array $ring) => collect($coordinates)->filter(fn (array $xy, string $id) => $xy[0] !== null
             && abs(hypot($xy[0] - $graph['layout']['center']['x'], $xy[1] - $graph['layout']['center']['y']) - $ring['r']) < 0.01);
@@ -155,7 +156,7 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertSame(2, count(array_filter(array_keys($coordinates), fn (string $id) => str_starts_with($id, 'documentation-') && $coordinates[$id][0] !== null)));
     }
 
-    #[TestDox('只有引文文件的圖，外圈不出現；引文文件被刪掉或改成草稿不影響其他節點的座標')]
+    #[TestDox('引文文件的出現與否不影響其他節點的座標')]
     public function test_citation_documents_do_not_move_the_other_nodes()
     {
         $this->smallGraph();
@@ -169,10 +170,11 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertSame($runsBefore, $this->layoutRuns);
         $this->assertSame($before, array_diff_key($this->coordinates($after), ["documentation-{$citation->id}" => true]));
 
-        // 沒有任何非引文的公開文件時，外圈不出現（實作與技術都在中圈）
+        // 沒有任何非引文的公開文件時：技術與實作各 1 條關係、沒有邊的技術是 0，兩圈
         Documentation::query()->whereNull('citation_key')->forceDelete();
-        $rings = $this->getJson('/api/graph')->assertOk()->json('layout.rings');
-        $this->assertSame(['middle'], array_column($rings, 'key'));
+        $graph = $this->getJson('/api/graph')->assertOk()->json();
+        $this->assertSame(['middle', 'outer'], array_column($graph['layout']['rings'], 'key'));
+        $this->assertNull(collect($graph['nodes'])->firstWhere('id', "documentation-{$citation->id}")['x']);
     }
 
     #[TestDox('排版本身出錯時 /api/graph 照常回 200：layout 與所有座標是 null，錯誤記進 log')]
@@ -218,13 +220,13 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertSame([null, null], $signedInCoordinates[$ids['hidden']]);
         $this->assertSame($guestCoordinates, array_diff_key($signedInCoordinates, [$ids['hidden'] => true]));
         $this->assertSame($guest['layout'], $signedIn['layout']);
-        // 版面的形狀：外框、圓心與有節點的圈。小圖裡沒有節點到 9 條關係，所以沒有 hub：
-        // 實作與技術（分類不是 packagetool）在中圈，文件在外圈；圈只有名稱與半徑，不帶節點種類
+        // 版面的形狀：外框、圓心與有節點的圈。小圖只有兩種關係數：文件、技術、實作都是 2 條，
+        // 沒有邊的技術是 0，切成兩圈（hub 留空）；圈只有名稱與半徑，不帶節點種類
         $this->assertSame(['width', 'height', 'center', 'rings'], array_keys($guest['layout']));
         $this->assertSame(['middle', 'outer'], array_column($guest['layout']['rings'], 'key'));
         $this->assertSame(['key', 'r'], array_keys($guest['layout']['rings'][0]));
         $this->assertEquals(['x' => $guest['layout']['width'] / 2, 'y' => $guest['layout']['height'] / 2], $guest['layout']['center']);
-        foreach (['published' => 1, 'technique' => 0, 'visible' => 0] as $name => $ring) {
+        foreach (['published' => 0, 'technique' => 0, 'visible' => 0, 'lonelyTechnique' => 1] as $name => $ring) {
             [$x, $y] = $guestCoordinates[$ids[$name]];
             $this->assertEqualsWithDelta(
                 $guest['layout']['rings'][$ring]['r'],
@@ -241,7 +243,7 @@ class HomeGraphLayoutCacheTest extends TestCase
         sort($active);
         $this->assertSame($active, $withCoordinates);
         $this->assertSame([null, null], $guestCoordinates[$ids['draft']]);
-        foreach (['published', 'technique', 'visible'] as $name) {
+        foreach (['published', 'technique', 'visible', 'lonelyTechnique'] as $name) {
             $this->assertIsNumeric($guestCoordinates[$ids[$name]][0], $name);
             $this->assertIsNumeric($guestCoordinates[$ids[$name]][1], $name);
         }
@@ -287,9 +289,9 @@ class HomeGraphLayoutCacheTest extends TestCase
                 'relation_id' => Relation::query()->value('id'),
             ]), true],
             '刪掉公開節點之間的邊' => [fn (array $ids) => DB::table('technique_implementation')->where('technique_id', $rawId($ids['technique']))->where('implementation_id', $rawId($ids['visible']))->delete(), true],
-            '技術換成套件工具分類' => [fn (array $ids) => DB::table('techniques')->where('id', $rawId($ids['technique']))->update(['type' => Scope::factory()->create(['name' => 'packagetool'])->id]), true],
-            '技術所屬的分類改名成套件工具' => [fn (array $ids) => DB::table('scopes')->where('id', DB::table('techniques')->where('id', $rawId($ids['technique']))->value('type'))->update(['name' => 'packagetool']), true],
-            // 下面這些不影響排版：標題與邊的述詞不進排版，連到未公開節點的邊會被濾掉
+            // 下面這些不影響排版：分類、標題與邊的述詞不進排版，連到未公開節點的邊會被濾掉
+            '技術換分類' => [fn (array $ids) => DB::table('techniques')->where('id', $rawId($ids['technique']))->update(['type' => Scope::factory()->create(['name' => 'packagetool'])->id]), false],
+            '技術所屬的分類改名' => [fn (array $ids) => DB::table('scopes')->where('id', DB::table('techniques')->where('id', $rawId($ids['technique']))->value('type'))->update(['name' => 'packagetool']), false],
             '改標題' => [fn (array $ids) => DB::table('techniques')->where('id', $rawId($ids['technique']))->update(['title' => '改過的標題']), false],
             '改邊的述詞' => [fn (array $ids) => DB::table('technique_implementation')->update(['relation_id' => Relation::factory()->create()->id]), false],
             '新增連到未公開文件的邊' => [fn (array $ids) => DB::table('entity_relations')->insert([
@@ -424,67 +426,69 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertSame(2, $this->layoutRuns);
     }
 
-    #[TestDox('技術的分類換成 packagetool 時，從中圈搬到外圈，讀圖時就重算')]
-    public function test_a_technique_moves_to_the_outer_ring_when_it_becomes_a_packagetool()
+    #[TestDox('技術換分類時座標不動，回應的 subtype 照常更新')]
+    public function test_changing_a_technique_category_does_not_move_anything()
     {
         $ids = $this->smallGraph();
         $before = $this->getJson('/api/graph')->assertOk()->json();
         $this->assertSame('middle', $this->ringOf($before, $ids['technique']));
-        $this->assertSame('outer', $this->ringOf($before, $ids['published']));
+        $this->assertSame('outer', $this->ringOf($before, $ids['lonelyTechnique']));
 
         $technique = Technique::findOrFail((int) explode('-', $ids['technique'], 2)[1]);
         $technique->update(['type' => Scope::factory()->create(['name' => 'packagetool'])->id]);
         $after = $this->getJson('/api/graph')->assertOk()->json();
 
-        $this->assertSame('outer', $this->ringOf($after, $ids['technique']));
-        $this->assertSame('middle', $this->ringOf($after, $ids['visible']));
         $this->assertSame('packagetool', collect($after['nodes'])->firstWhere('id', $ids['technique'])['subtype']);
-        $this->assertSame(2, $this->layoutRuns);
+        $this->assertEquals($this->coordinates($before), $this->coordinates($after));
+        $this->assertSame($before['layout'], $after['layout']);
+        $this->assertSame(1, $this->layoutRuns);
     }
 
-    #[TestDox('關係數只算排版用的邊：引文文件、未公開的文件與實作、重複的邊都不算，9 個不同的公開鄰居才進中心圈')]
-    public function test_hub_degree_counts_only_edges_between_laid_out_nodes()
+    #[TestDox('關係數只算排版用的邊，不算引文與隱藏的節點')]
+    public function test_degree_counts_only_edges_between_laid_out_nodes()
     {
         $relation = Relation::factory()->create();
         $otherRelation = Relation::factory()->create();
+        // 實作 R 連 3 個技術（關係數 3，是最多的）；另有 4 個沒有邊的技術
+        $hubImplementation = Implementation::factory()->create(['is_visible' => true]);
+        $hubTechniques = Technique::factory()->count(3)->create();
+        foreach ($hubTechniques as $technique) {
+            $technique->implementations()->attach($hubImplementation->id, ['relation_id' => $relation->id]);
+        }
+        Technique::factory()->count(4)->create();
+        // 實作 S 只有一個公開鄰居（另一個實作 E），這一對用兩條 entity_relations（方向相反、述詞不同）連：只算一條
         $subject = Implementation::factory()->create(['is_visible' => true]);
         $subjectId = "implementation-{$subject->id}";
-        $techniques = Technique::factory()->count(7)->create();
-        foreach ($techniques as $technique) {
-            $technique->implementations()->attach($subject->id, ['relation_id' => $relation->id]);
-        }
-        // 另一個實作：同一對節點用兩條 entity_relations（方向相反、述詞不同）連，只算一條 → 到這裡 8 個不同的公開鄰居
         $peer = Implementation::factory()->create(['is_visible' => true]);
         foreach ([[$subject->id, $peer->id, $relation->id], [$peer->id, $subject->id, $otherRelation->id]] as [$from, $to, $relationId]) {
             DB::table('entity_relations')->insert(['entity_type' => 'implementation', 'subject_id' => $from, 'object_id' => $to, 'relation_id' => $relationId]);
         }
-        // 不算的邊：引文流程建的文件、未公開的文件、不公開的實作
+        // 不算的邊：引文流程建的文件、未公開的文件、不公開的實作。全部算進去的話，S 的邊會比 R 多
         $citation = $this->citationDocument('被文章引用的網頁', 'example.com/cited');
         $draft = Documentation::factory()->create(['status' => Documentation::STATUS_DRAFT]);
         $hidden = Implementation::factory()->create(['is_visible' => false]);
         $citation->implementations()->attach($subject->id, ['relation_id' => $relation->id]);
         $draft->implementations()->attach($subject->id, ['relation_id' => $relation->id]);
-        $hidden->documentations()->attach(Documentation::factory()->create(['status' => Documentation::STATUS_PUBLISHED])->id, ['relation_id' => $relation->id]);
         DB::table('entity_relations')->insert(['entity_type' => 'implementation', 'subject_id' => $subject->id, 'object_id' => $hidden->id, 'relation_id' => $relation->id]);
 
         $graph = $this->getJson('/api/graph')->assertOk()->json();
 
-        // 回應的邊比 8 條多（引文與草稿的邊照常回，重複的那一對有兩條），排版只用 8 個公開鄰居
-        $this->assertNotContains('hub', array_column($graph['layout']['rings'], 'key'));
+        // 關係數：R 是 3，S、E 與 R 的技術是 1，沒有邊的技術是 0；10 個節點切成 1、5、4
+        $this->assertSame(['hub', 'middle', 'outer'], array_column($graph['layout']['rings'], 'key'));
+        $this->assertSame('hub', $this->ringOf($graph, "implementation-{$hubImplementation->id}"));
         $this->assertSame('middle', $this->ringOf($graph, $subjectId));
+        $this->assertSame('middle', $this->ringOf($graph, "implementation-{$peer->id}"));
+        $this->assertNull(collect($graph['nodes'])->firstWhere('id', "documentation-{$citation->id}")['x']);
+        $this->assertNull(collect($graph['nodes'])->firstWhere('id', "documentation-{$draft->id}")['x']);
 
-        // 再多一個公開鄰居（已發布、不是引文的文件）：9 個，進中心圈
-        $published = Documentation::factory()->create(['status' => Documentation::STATUS_PUBLISHED]);
-        $published->implementations()->attach($subject->id, ['relation_id' => $relation->id]);
+        // S 多連 3 個公開的技術：關係數 4，超過 R，兩個一起進 hub
+        foreach (Technique::factory()->count(3)->create() as $technique) {
+            $technique->implementations()->attach($subject->id, ['relation_id' => $relation->id]);
+        }
         $graph = $this->getJson('/api/graph')->assertOk()->json();
 
-        $this->assertSame(['hub', 'middle', 'outer'], array_column($graph['layout']['rings'], 'key'));
         $this->assertSame('hub', $this->ringOf($graph, $subjectId));
-        $this->assertSame('outer', $this->ringOf($graph, "documentation-{$published->id}"));
-        $this->assertSame('middle', $this->ringOf($graph, "technique-{$techniques[0]->id}"));
-        $this->assertNull(collect($graph['nodes'])->firstWhere('id', "documentation-{$citation->id}")['x']);
-        // 中心圈只有這一個節點，半徑是起始值
-        $this->assertSame(110.0, (float) $graph['layout']['rings'][0]['r']);
+        $this->assertSame('hub', $this->ringOf($graph, "implementation-{$hubImplementation->id}"));
     }
 
     /** @return array<string, array{0: mixed}> */
