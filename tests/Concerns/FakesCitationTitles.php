@@ -9,8 +9,8 @@ use Illuminate\Support\Facades\Http;
  * 引文建文件時會去抓被引用那一頁的標題（`CitationTitleFetcher`），測試不能真的連出去。
  *
  * `TestCase` 預設就用 `blockCitationTitleFetchingByDefault()`：抓取器關掉，一個請求都不送，
- * 標題一律走備案（來源節的說明、網址）。不是用 `Http::fake()` 擋：那會排在各測試自己的 `Http::fake()` 前面，
- * 把它們蓋掉（同 `FakesNeato` 的說明）。要測抓標題的測試呼叫 `fakeCitationTitlePages()`。
+ * 標題一律走備案（來源節的說明、網址）。不是用 `Http::fake()` 擋：`setUp()` 註冊的假回應排在各測試自己的
+ * `Http::fake()` 前面，同一個網址會先比對到它，把測試自己的回應蓋掉。要測抓標題的測試呼叫 `fakeCitationTitlePages()`。
  */
 trait FakesCitationTitles
 {
