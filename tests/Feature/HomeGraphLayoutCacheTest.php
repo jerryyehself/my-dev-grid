@@ -143,7 +143,7 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertNull($nodes[$citationId]['y']);
         $this->assertNotNull($nodes[$officialId]['x']);
         $this->assertNotNull($nodes[$ids['published']]['x']);
-        // 排版只算沒有 citation_key 的文件：關係數 2 的是公開的文件、技術、實作（彼此都有邊，在 middle，第一圈）；
+        // 排版只算沒有 citation_key 的文件：關係數 2 的是公開的文件、技術、實作（彼此都有邊，在 hub，第一圈）；
         // 沒有邊的技術與另一篇文件關係數是 0（在 outer）。引文文件連到技術的邊不算，技術的關係數仍是 2
         $coordinates = $this->coordinates($graph);
         $onRing = fn (array $ring) => collect($coordinates)->filter(fn (array $xy, string $id) => $xy[0] !== null
@@ -152,7 +152,7 @@ class HomeGraphLayoutCacheTest extends TestCase
             [3, 2],
             array_map(fn (array $ring) => $onRing($ring)->count(), $graph['layout']['rings']),
         );
-        $this->assertSame(['middle', 'outer'], array_column($graph['layout']['rings'], 'key'));
+        $this->assertSame(['hub', 'outer'], array_column($graph['layout']['rings'], 'key'));
         $this->assertSame(2, count(array_filter(array_keys($coordinates), fn (string $id) => str_starts_with($id, 'documentation-') && $coordinates[$id][0] !== null)));
     }
 
@@ -173,7 +173,7 @@ class HomeGraphLayoutCacheTest extends TestCase
         // 沒有任何非引文的公開文件時：技術與實作各 1 條關係、沒有邊的技術是 0，兩圈
         Documentation::query()->whereNull('citation_key')->forceDelete();
         $graph = $this->getJson('/api/graph')->assertOk()->json();
-        $this->assertSame(['middle', 'outer'], array_column($graph['layout']['rings'], 'key'));
+        $this->assertSame(['hub', 'outer'], array_column($graph['layout']['rings'], 'key'));
         $this->assertNull(collect($graph['nodes'])->firstWhere('id', "documentation-{$citation->id}")['x']);
     }
 
@@ -221,9 +221,9 @@ class HomeGraphLayoutCacheTest extends TestCase
         $this->assertSame($guestCoordinates, array_diff_key($signedInCoordinates, [$ids['hidden'] => true]));
         $this->assertSame($guest['layout'], $signedIn['layout']);
         // 版面的形狀：外框、圓心與有節點的圈。小圖只有兩種關係數：文件、技術、實作都是 2 條，
-        // 沒有邊的技術是 0，切成兩圈（hub 留空）；圈只有名稱與半徑，不帶節點種類
+        // 沒有邊的技術是 0，切成兩圈（hub 與 outer，middle 留空）；圈只有名稱與半徑，不帶節點種類
         $this->assertSame(['width', 'height', 'center', 'rings'], array_keys($guest['layout']));
-        $this->assertSame(['middle', 'outer'], array_column($guest['layout']['rings'], 'key'));
+        $this->assertSame(['hub', 'outer'], array_column($guest['layout']['rings'], 'key'));
         $this->assertSame(['key', 'r'], array_keys($guest['layout']['rings'][0]));
         $this->assertEquals(['x' => $guest['layout']['width'] / 2, 'y' => $guest['layout']['height'] / 2], $guest['layout']['center']);
         foreach (['published' => 0, 'technique' => 0, 'visible' => 0, 'lonelyTechnique' => 1] as $name => $ring) {
@@ -431,7 +431,7 @@ class HomeGraphLayoutCacheTest extends TestCase
     {
         $ids = $this->smallGraph();
         $before = $this->getJson('/api/graph')->assertOk()->json();
-        $this->assertSame('middle', $this->ringOf($before, $ids['technique']));
+        $this->assertSame('hub', $this->ringOf($before, $ids['technique']));
         $this->assertSame('outer', $this->ringOf($before, $ids['lonelyTechnique']));
 
         $technique = Technique::findOrFail((int) explode('-', $ids['technique'], 2)[1]);

@@ -17,8 +17,8 @@ namespace App\Services;
  * `hub`，其次是 `middle`，最少的是 `outer`。沒有固定的關係數門檻，門檻跟著資料走。
  * 關係數相同的節點一定在同一圈，所以切點只能落在關係數改變的地方，兩個切點要選讓三圈人數離三分之一
  * 最遠的那一圈差距最小；差距一樣時選 `hub` 較小的，再一樣選 `middle` 較小的（見 `cutPoints()`）。
- * 關係數的種類太少時有的圈會沒有節點（全部一樣時只剩 `outer`，只有兩種時 `hub` 留空），沒有節點的圈不排，
- * 剩下的圈照順序由內往外用起始半徑。圈不代表節點種類，種類由前端用節點顏色分辨。
+ * 關係最多的一組一定在 `hub`，最少的一組一定在 `outer`：關係數全部一樣時只有 `hub` 一圈，只有兩種時 `middle` 留空。
+ * 沒有節點的圈不排，剩下的圈照順序由內往外用起始半徑。圈不代表節點種類，種類由前端用節點顏色分辨。
  *
  * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是 `middle`）再多轉
  * 它自己的半格；這只是把那一圈的格位錯開，不保證不同圈的節點不會落在同一條半徑上：
@@ -221,7 +221,9 @@ final class HomeGraphLayout
 
     /**
      * 兩個切點：把由多到少排好的關係數分組切成三段（`hub`、`middle`、`outer`）。回傳 `[hub 的組數, hub 加 middle 的組數]`，
-     * 也就是 `hub` 是前 `$hubEnd` 組、`middle` 是接著到 `$middleEnd` 為止、`outer` 是其餘。一圈可以沒有任何一組。
+     * 也就是 `hub` 是前 `$hubEnd` 組、`middle` 是接著到 `$middleEnd` 為止、`outer` 是其餘。
+     * 關係最多的一組一定在 `hub`，關係最少的一組（有兩組以上時）一定在 `outer`；只有 `middle` 可以沒有任何一組。
+     * 所以只有一組時全部在 `hub`，只有兩組時高的在 `hub`、低的在 `outer`。
      * 目標是三圈各佔 n/3 人（n 是總數）；每一種切法看三圈的人數離 n/3 最遠的差距，取最小的。
      * 差距一樣時，`hub` 人數少的優先，再一樣 `middle` 人數少的優先，所以結果是唯一的。
      *
@@ -238,16 +240,18 @@ final class HomeGraphLayout
             $prefix[] = end($prefix) + $size;
         }
 
+        $groups = count($sizes);
         $best = null;
         $bestScore = PHP_INT_MAX;
-        for ($i = 0; $i <= count($sizes); $i++) {
-            for ($j = $i; $j <= count($sizes); $j++) {
+        for ($i = 1; $i <= $groups; $i++) {
+            for ($j = $i; $j <= max($i, $groups - 1); $j++) {
                 $score = max(
                     abs(3 * $prefix[$i] - $total),
                     abs(3 * ($prefix[$j] - $prefix[$i]) - $total),
                     abs(3 * ($total - $prefix[$j]) - $total),
                 );
                 // i、j 由小到大試，只有嚴格更好才換，所以平手時留下 hub 較小、再來 middle 較小的
+                // （i 從 1 起：hub 不空；j 最多到最後一組之前：有兩組以上時 outer 不空）
                 if ($score < $bestScore) {
                     $bestScore = $score;
                     $best = [$i, $j];

@@ -342,14 +342,14 @@ class HomeGraphLayoutTest extends TestCase
             $this->assertCount(1, $keys, "關係數 {$degree} 的節點要在同一圈");
         }
 
-        // 獨立算最佳的切法：用 n/3 的三倍整數比較
+        // 獨立算最佳的切法：用 n/3 的三倍整數比較。hub 不空；有兩組以上時 outer 也不空
         $sizes = array_count_values($degreeOf);
         krsort($sizes);
         $sizes = array_values($sizes);
         $n = count($nodes);
         $best = PHP_INT_MAX;
-        for ($i = 0; $i <= count($sizes); $i++) {
-            for ($j = $i; $j <= count($sizes); $j++) {
+        for ($i = 1; $i <= count($sizes); $i++) {
+            for ($j = $i; $j <= max($i, count($sizes) - 1); $j++) {
                 $hub = array_sum(array_slice($sizes, 0, $i));
                 $middle = array_sum(array_slice($sizes, $i, $j - $i));
                 $best = min($best, max(abs(3 * $hub - $n), abs(3 * $middle - $n), abs(3 * ($n - $hub - $middle) - $n)));
@@ -378,7 +378,10 @@ class HomeGraphLayoutTest extends TestCase
             '四組一樣大，平手時 hub 與 middle 取小的' => [[[6, 4], [6, 2], [6, 1], [6, 0]], [6, 6, 12]],
             '最前面一組就超過三分之一' => [[[10, 4], [3, 2], [4, 1], [3, 0]], [10, 3, 7]],
             '最後面一組超過三分之一' => [[[5, 4], [3, 2], [2, 1], [10, 0]], [5, 5, 10]],
-            '只有兩組，hub 留空' => [[[6, 4], [6, 0]], [0, 6, 6]],
+            '只有兩組，middle 留空' => [[[6, 4], [6, 0]], [6, 0, 6]],
+            '只有一組，全部在 hub' => [[[7, 4]], [7, 0, 0]],
+            '兩邊的組都很小，中間一大組' => [[[5, 4], [20, 2], [5, 0]], [5, 20, 5]],
+            '關係最多的組很小，仍是 hub' => [[[3, 2], [30, 1], [30, 0]], [3, 30, 30]],
         ];
     }
 
@@ -405,8 +408,8 @@ class HomeGraphLayoutTest extends TestCase
             '9 組、18 個，三等分' => [9, [6, 6, 6]],
             '10 組、20 個，不能整除，平手取小的' => [10, [6, 6, 8]],
             '7 組、14 個' => [7, [4, 4, 6]],
-            '2 組、4 個，hub 留空' => [2, [0, 2, 2]],
-            '1 組、2 個，全部同關係數' => [1, [0, 0, 2]],
+            '2 組、4 個，middle 留空' => [2, [2, 0, 2]],
+            '1 組、2 個，全部同關係數' => [1, [2, 0, 0]],
         ];
     }
 
@@ -580,23 +583,23 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('沒有節點的圈不排，剩下的圈用起始半徑')]
     public function test_an_empty_ring_is_skipped()
     {
-        // 只有兩種關係數：平手時 hub 取小的，hub 是空的，高關係數的在 middle，低的在 outer
+        // 只有兩種關係數：高的在 hub，低的在 outer，middle 留空
         [$nodes, $edges] = $this->tiers([[6, 4], [6, 0]]);
         $layout = (new HomeGraphLayout)->layout($nodes, $edges);
 
-        $this->assertSame([['key' => 'middle', 'r' => 110.0], ['key' => 'outer', 'r' => 300.0]], $layout['rings']);
+        $this->assertSame([['key' => 'hub', 'r' => 110.0], ['key' => 'outer', 'r' => 300.0]], $layout['rings']);
         $this->assertCount(12, $layout['positions']);
         $this->assertSame(2 * (300 + HomeGraphLayout::PADDING), $layout['width']);
-        // 錯開半格的是剩下的第二圈（outer），不是名叫 middle 的那一圈：第 0 格在 -π/2 + π/6
+        // 錯開半格的是剩下的第二圈（這裡是 outer，不是名叫 middle 的那一圈）：第 0 格在 -π/2 + π/6
         $angles = array_column($this->polar($layout, $this->idsByRing($layout)['outer']), 'angle');
         $this->assertEqualsWithDelta(-M_PI / 2 + M_PI / 6 - 2 * M_PI / 6, $angles[0], self::DELTA);
 
-        // 所有節點關係數相同：只有一圈，起始半徑，放在 outer
+        // 所有節點關係數相同：只有一圈，起始半徑，放在 hub
         foreach ([1, 2, 3, 7] as $count) {
-            $this->assertSame([['key' => 'outer', 'r' => 110.0]], (new HomeGraphLayout)->layout($this->nodes(['technique' => $count]), [])['rings'], "{$count} 個沒有邊");
+            $this->assertSame([['key' => 'hub', 'r' => 110.0]], (new HomeGraphLayout)->layout($this->nodes(['technique' => $count]), [])['rings'], "{$count} 個沒有邊");
         }
         [$nodes, $edges] = $this->tiers([[6, 2]]);
-        $this->assertSame([['key' => 'outer', 'r' => 110.0]], (new HomeGraphLayout)->layout($nodes, $edges)['rings']);
+        $this->assertSame([['key' => 'hub', 'r' => 110.0]], (new HomeGraphLayout)->layout($nodes, $edges)['rings']);
     }
 
     #[TestDox('不到三個節點也排得出來，同圈的不拆開')]
@@ -604,23 +607,23 @@ class HomeGraphLayoutTest extends TestCase
     {
         // 一個、兩個節點：沒有邊或有一條邊都只有一圈
         $one = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 1]), []);
-        $this->assertSame(['outer'], $this->ringKeys($one));
-        $this->assertSame([['key' => 'outer', 'r' => 110.0]], $one['rings']);
+        $this->assertSame(['hub'], $this->ringKeys($one));
+        $this->assertSame([['key' => 'hub', 'r' => 110.0]], $one['rings']);
 
         $twoApart = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 1, 'documentation' => 1]), []);
         $twoLinked = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 1, 'documentation' => 1]), [$this->edge('implementation-1', 'documentation-1')]);
         foreach ([$twoApart, $twoLinked] as $layout) {
-            $this->assertSame(['outer'], $this->ringKeys($layout));
+            $this->assertSame(['hub'], $this->ringKeys($layout));
             $this->assertCount(2, $layout['positions']);
         }
 
-        // 三個節點排成一條線：中間的關係數 2、兩端各 1，切成 0、1、2
+        // 三個節點排成一條線：中間的關係數 2、兩端各 1，中間的在 hub，兩端在 outer
         $path = (new HomeGraphLayout)->layout(
             $this->nodes(['technique' => 3]),
             [$this->edge('technique-1', 'technique-2'), $this->edge('technique-2', 'technique-3')],
         );
-        $this->assertSame(['middle', 'outer'], $this->ringKeys($path));
-        $this->assertSame(['middle' => ['technique-2'], 'outer' => ['technique-1', 'technique-3']], $this->idsByRing($path));
+        $this->assertSame(['hub', 'outer'], $this->ringKeys($path));
+        $this->assertSame(['hub' => ['technique-2'], 'outer' => ['technique-1', 'technique-3']], $this->idsByRing($path));
     }
 
     #[TestDox('沒有任何公開節點時，外框是 0×0、沒有圈、沒有座標')]
@@ -757,7 +760,7 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('一對一的邊照 id 排會交叉，排完都不交叉')]
     public function test_a_reversed_matching_is_untangled()
     {
-        // 實作 i 連文件 (13-i)；實作之間再連成一圈，關係數 3 比文件的 1 多：實作在 middle，文件在 outer
+        // 實作 i 連文件 (13-i)；實作之間再連成一圈，關係數 3 比文件的 1 多：實作在 hub，文件在 outer
         $implementations = $this->ids('implementation', 12);
         $nodes = [...$this->nodes(['implementation' => 12]), ...$this->nodes(['documentation' => 12])];
         $edges = [
@@ -767,8 +770,8 @@ class HomeGraphLayoutTest extends TestCase
 
         $layout = (new HomeGraphLayout)->layout($nodes, $edges);
 
-        $this->assertSame(['middle', 'outer'], $this->ringKeys($layout));
-        $this->assertEqualsCanonicalizing($implementations, $this->idsByRing($layout)['middle']);
+        $this->assertSame(['hub', 'outer'], $this->ringKeys($layout));
+        $this->assertEqualsCanonicalizing($implementations, $this->idsByRing($layout)['hub']);
         $this->assertGreaterThan(0, $this->crossings($this->initialPositions($layout), $edges));
         $this->assertSame(0, $this->crossings($layout['positions'], $edges));
     }
@@ -904,8 +907,8 @@ class HomeGraphLayoutTest extends TestCase
         $kept = ["documentation-{$published->id}", "technique-{$technique->id}", "implementation-{$visibleImplementation->id}"];
         $this->assertEqualsCanonicalizing($kept, array_keys($layout['positions']));
         // 三個節點彼此都連（各 2 條關係）：不公開的實作與文件、已刪除的技術的邊都不算，所以關係數一樣，同在一圈
-        $this->assertSame(['outer'], $this->ringKeys($layout));
-        $this->assertEqualsCanonicalizing($kept, $this->idsByRing($layout)['outer']);
+        $this->assertSame(['hub'], $this->ringKeys($layout));
+        $this->assertEqualsCanonicalizing($kept, $this->idsByRing($layout)['hub']);
         // /api/graph 自己回的座標也是同一批節點
         $withCoordinates = collect($graph['nodes'])->whereNotNull('x')->pluck('id')->all();
         $this->assertEqualsCanonicalizing($kept, $withCoordinates);
