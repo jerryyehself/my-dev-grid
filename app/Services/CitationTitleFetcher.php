@@ -255,13 +255,15 @@ final class CitationTitleFetcher
 
     /**
      * 系統 DNS 的 A、AAAA 紀錄，加上系統解析器（含 `/etc/hosts`）的 IPv4：兩邊的聯集都要過檢查。
+     * 有些 PHP 建置（musl）沒有 `dns_get_record()`，那時只用系統解析器。
      *
      * @return list<string>
      */
     private static function lookup(string $host): array
     {
         $addresses = [];
-        foreach (@dns_get_record($host, DNS_A | DNS_AAAA) ?: [] as $record) {
+        $records = function_exists('dns_get_record') ? @dns_get_record($host, DNS_A | DNS_AAAA) : [];
+        foreach ($records ?: [] as $record) {
             $addresses[] = $record['ip'] ?? $record['ipv6'] ?? null;
         }
         foreach (@gethostbynamel($host) ?: [] as $ip) {
