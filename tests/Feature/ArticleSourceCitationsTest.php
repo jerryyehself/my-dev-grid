@@ -116,15 +116,21 @@ class ArticleSourceCitationsTest extends TestCase
     {
         $sources = ['- A：https://example.com/a', '- [B](https://example.com/b)'];
         $articleId = $this->importArticle('post-a', $sources);
-        $documents = Documentation::orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray();
+        // 只比被引用的文件：文章本身內文變了，updated_at 本來就會更新
+        $citedDocuments = fn () => Documentation::whereKeyNot($articleId)->orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray();
+        $documents = $citedDocuments();
+        $this->assertCount(2, $documents);
         $edges = EntityRelation::orderBy('id')->get()->toArray();
         $this->assertCount(2, $edges);
+
+        // 時間往後推，文件或邊被重寫過的話 updated_at 一定看得出來，不看測試剛好跑在同一秒內
+        $this->travel(2)->seconds();
 
         foreach (['第二版。', '第三版。'] as $lead) {
             $this->importArticle('post-a', $sources, $lead, 'update');
         }
 
-        $this->assertSame($documents, Documentation::orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray());
+        $this->assertSame($documents, $citedDocuments());
         $this->assertSame($edges, EntityRelation::orderBy('id')->get()->toArray());
 
         // 直接再跑一次同步也一樣：沒有新文件、沒有新邊、沒有刪邊
