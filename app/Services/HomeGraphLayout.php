@@ -11,10 +11,19 @@ namespace App\Services;
  * 節點上沒有欄位能分辨，這裡擋不掉。未公開的文件節點照常在回應裡（`active` 為 false），
  * 這裡濾掉它們與連到它們的邊。
  *
- * 三圈依節點種類分，由內到外是實作、技術、文件：技術夾在連到它的兩種節點中間，所以多數邊連到相鄰的圈。
- * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是技術圈）再多轉
+ * 三圈由內到外是 `hub`、`middle`、`outer`，節點放哪一圈只看「直接關係有幾條」，不看節點是什麼：
+ * 關係數是排版實際用到的邊（公開節點之間、同一對節點只算一條、不含連到自己的）上，跟這個節點相連的
+ * 另一端有幾個。節點依關係數由多到少排，切成三組，每組的目標人數是總數的三分之一：關係最多的一組是
+ * `hub`，其次是 `middle`，最少的是 `outer`。沒有固定的關係數門檻，門檻跟著資料走。
+ * 關係數相同的節點一定在同一圈，所以切點只能落在關係數改變的地方，兩個切點要選讓三圈人數離三分之一
+ * 的差距最平均（由最遠的一圈比起，見 `cutPoints()`）；完全一樣時選 `hub` 較小的，再一樣選 `middle` 較小的。
+ * 關係最多的一組一定在 `hub`，最少的一組一定在 `outer`：關係數全部一樣時只有 `hub` 一圈，
+ * 只有兩種時 `middle` 留空，三種以上時三圈都有節點。
+ * 沒有節點的圈不排，剩下的圈照順序由內往外用起始半徑。圈不代表節點種類，種類由前端用節點顏色分辨。
+ *
+ * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是 `middle`）再多轉
  * 它自己的半格；這只是把那一圈的格位錯開，不保證不同圈的節點不會落在同一條半徑上：
- * 實作圈與文件圈從來沒有互相錯開，格數是奇數的圈會有一格在正下方，所以節點數剛好湊上時，
+ * 第一圈與第三圈從來沒有互相錯開，格數是奇數的圈會有一格在正下方，所以節點數剛好湊上時，
  * 不同圈的節點仍可能同角度。邊穿過別的節點中心也不算交叉（見 `segmentsCross()`）。
  * 圈內的順序用圓周重心法排：每個節點的重心是「所有鄰居的方向向量相加後的方向」，
  * 依重心的角度排序，再把整圈轉到重心與格位角度差最小的位置，跑 `ROUNDS` 輪，保留邊交叉最少的一輪
@@ -28,14 +37,17 @@ namespace App\Services;
 final class HomeGraphLayout
 {
     /**
-     * 排版方式的版本。演算法、`RING_TYPES` 的順序或換算改了就加一：
+     * 排版方式的版本。演算法、分圈的規則或換算改了就加一：
      * `HomeGraphLayoutCache` 把它放進指紋，舊的座標才會被換掉，不用等圖的資料變動。
      * 下面的尺寸常數也在指紋裡（見 `parameters()`），改它們不用另外加這個。
      */
-    public const LAYOUT_VERSION = 3;
+    public const LAYOUT_VERSION = 5;
 
-    /** 由內到外的三圈，每一圈放一種節點。節點 id 的開頭（`technique-12` 的 `technique`）就是種類。 */
-    public const RING_TYPES = ['implementation', 'technique', 'documentation'];
+    /** 由內到外的三圈的名稱，也是 `layout()` 回傳的 `rings[].key`。分圈的規則見類別的說明。 */
+    public const RING_KEYS = ['hub', 'middle', 'outer'];
+
+    /** 會排版的節點種類。節點 id 的開頭（`technique-12` 的 `technique`）就是種類，不是這三種的不排。 */
+    public const NODE_TYPES = ['implementation', 'technique', 'documentation'];
 
     /** 三圈的起始半徑，單位 pt，由內到外。節點多到擠不下時會放大，見 `radii()`。 */
     public const BASE_RADII = [110.0, 300.0, 470.0];
@@ -80,7 +92,8 @@ final class HomeGraphLayout
     {
         return [
             self::LAYOUT_VERSION,
-            self::RING_TYPES,
+            self::RING_KEYS,
+            self::NODE_TYPES,
             self::BASE_RADII,
             self::NODE_DIAMETER,
             self::MIN_NODE_PITCH,
@@ -101,26 +114,27 @@ final class HomeGraphLayout
 
     /**
      * 排出每個公開節點的座標。單位 pt，原點在左上角、y 向下，`width`／`height` 是外框大小，
-     * `center` 是圓心，`rings` 是有節點的圈由內到外的種類與半徑（沒有節點的圈不列）。
+     * `center` 是圓心，`rings` 是有節點的圈由內到外的名稱（`hub`、`middle`、`outer`）與半徑（沒有節點的圈不列）。
      * 沒有任何公開節點時，外框是 0×0、`rings` 是空的。
      *
      * @param  iterable<array<string, mixed>>  $nodes  `GET /api/graph` 的節點，用到 `id`、`active`
      * @param  iterable<array<string, mixed>>  $edges  `GET /api/graph` 的邊，用到 `source`、`target`
-     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     public function layout(iterable $nodes, iterable $edges): array
     {
         $this->swapPasses = 0;
-        $rings = $this->rings($nodes);
+        $public = $this->publicNodes($nodes);
 
-        if ($rings === []) {
+        if ($public === []) {
             return ['width' => 0.0, 'height' => 0.0, 'center' => ['x' => 0.0, 'y' => 0.0], 'rings' => [], 'positions' => []];
         }
 
-        $ids = array_merge(...array_column($rings, 'ids'));
-        $pairs = $this->publicEdges($ids, $edges);
-        $radii = $this->radii(array_map(fn (array $ring) => count($ring['ids']), $rings));
-        $slots = $this->slotAngles(array_map(fn (array $ring) => count($ring['ids']), $rings));
+        $pairs = $this->publicEdges($public, $edges);
+        $rings = $this->rings($public, $pairs);
+        $counts = array_map(fn (array $ring) => count($ring['ids']), $rings);
+        $radii = $this->radii($counts);
+        $slots = $this->slotAngles($counts);
 
         $order = $this->optimise(array_column($rings, 'ids'), $pairs, $radii, $slots);
 
@@ -134,43 +148,128 @@ final class HomeGraphLayout
             'width' => round(2 * $half, 2),
             'height' => round(2 * $half, 2),
             'center' => ['x' => round($half, 2), 'y' => round($half, 2)],
-            'rings' => array_map(fn (array $ring, float $r) => ['type' => $ring['type'], 'r' => round($r, 2)], $rings, $radii),
+            'rings' => array_map(fn (array $ring, float $r) => ['key' => $ring['key'], 'r' => round($r, 2)], $rings, $radii),
             'positions' => $positions,
         ];
     }
 
     /**
-     * 有節點的圈，由內到外。節點只留已公開的（`active` 是 true），沒有這個欄位也當作不公開；
-     * id 的開頭不是三種種類之一的也不排。每圈的 id 先排序（數字照大小），輸入順序不影響結果。
+     * 要排的節點 id。只留已公開的（`active` 是 true），沒有這個欄位也當作不公開；
+     * id 的開頭不是 `NODE_TYPES` 之一的也不排。同一個 id 重複出現只留一個。
      *
      * @param  iterable<array<string, mixed>>  $nodes
-     * @return list<array{type: string, ids: list<string>}>
+     * @return list<string>
      */
-    private function rings(iterable $nodes): array
+    private function publicNodes(iterable $nodes): array
     {
-        $byType = array_fill_keys(self::RING_TYPES, []);
+        $public = [];
         foreach ($nodes as $node) {
             $id = $node['id'] ?? null;
             if (($node['active'] ?? false) !== true || ! is_string($id)) {
                 continue;
             }
             $type = strstr($id, '-', true);
-            if ($type !== false && isset($byType[$type])) {
-                $byType[$type][$id] = true;
+            if ($type !== false && in_array($type, self::NODE_TYPES, true)) {
+                $public[$id] = true;
             }
         }
 
+        return array_map('strval', array_keys($public));
+    }
+
+    /**
+     * 有節點的圈，由內到外（`RING_KEYS` 的順序，沒有節點的圈略過）。每圈的 id 先排序（數字照大小），
+     * 輸入順序不影響結果。依關係數分三圈的規則見類別的說明。
+     *
+     * @param  list<string>  $ids  公開節點的 id
+     * @param  list<array{0: string, 1: string}>  $pairs  `publicEdges()` 的結果，同一對節點只有一條
+     * @return list<array{key: string, ids: list<string>}>
+     */
+    private function rings(array $ids, array $pairs): array
+    {
+        $degree = [];
+        foreach ($pairs as [$a, $b]) {
+            $degree[$a] = ($degree[$a] ?? 0) + 1;
+            $degree[$b] = ($degree[$b] ?? 0) + 1;
+        }
+
+        // 關係數 => 節點 id；由關係數多的組排到少的組
+        $groups = [];
+        foreach ($ids as $id) {
+            $groups[$degree[$id] ?? 0][] = $id;
+        }
+        krsort($groups, SORT_NUMERIC);
+        $groups = array_values($groups);
+
+        [$hubEnd, $middleEnd] = $this->cutPoints(array_map('count', $groups));
+        $byKey = [
+            'hub' => array_merge([], ...array_slice($groups, 0, $hubEnd)),
+            'middle' => array_merge([], ...array_slice($groups, $hubEnd, $middleEnd - $hubEnd)),
+            'outer' => array_merge([], ...array_slice($groups, $middleEnd)),
+        ];
+
         $rings = [];
-        foreach ($byType as $type => $set) {
-            if ($set === []) {
+        foreach ($byKey as $key => $members) {
+            if ($members === []) {
                 continue;
             }
-            $ids = array_map('strval', array_keys($set));
-            sort($ids, SORT_NATURAL);
-            $rings[] = ['type' => $type, 'ids' => $ids];
+            sort($members, SORT_NATURAL);
+            $rings[] = ['key' => $key, 'ids' => $members];
         }
 
         return $rings;
+    }
+
+    /**
+     * 兩個切點：把由多到少排好的關係數分組切成三段（`hub`、`middle`、`outer`）。回傳 `[hub 的組數, hub 加 middle 的組數]`，
+     * 也就是 `hub` 是前 `$hubEnd` 組、`middle` 是接著到 `$middleEnd` 為止、`outer` 是其餘。
+     * 關係最多的一組一定在 `hub`，關係最少的一組（有兩組以上時）一定在 `outer`，有三組以上時 `middle` 也不空；
+     * 這些限制寫在迴圈的範圍裡。所以只有一組時全部在 `hub`，只有兩組時高的在 `hub`、低的在 `outer`，只有這兩種情況 `middle` 是空的。
+     *
+     * 目標是三圈各佔 n/3 人（n 是總數）。每一種切法算三圈人數離 n/3 的差距，由大到小排好，
+     * 逐項比較（先比最遠的那一圈，一樣再比第二遠的，再比第三），取最小的：不只讓最遠的一圈盡量近，
+     * 被迫很大的那一圈（例如關係數最少的一大組）決定了最大差距時，其餘兩圈仍盡量平均。
+     * 完全一樣時，`hub` 人數少的優先，再一樣 `middle` 人數少的優先，所以結果是唯一的。
+     *
+     * 比較時差距乘三（`|3·人數 - n|`），不用除法，沒有浮點誤差。
+     *
+     * @param  list<int>  $sizes  每一組的人數，由關係數多的組排到少的組
+     * @return array{0: int, 1: int}
+     */
+    private function cutPoints(array $sizes): array
+    {
+        $total = array_sum($sizes);
+        $prefix = [0];
+        foreach ($sizes as $size) {
+            $prefix[] = end($prefix) + $size;
+        }
+
+        $groups = count($sizes);
+        // hubEnd：hub 至少一組；有三組以上時要留給 middle 與 outer 各至少一組
+        $lastHubEnd = $groups >= 3 ? $groups - 2 : 1;
+        // middleEnd：有兩組以上時 outer 至少一組；有三組以上時 middle 至少一組
+        $lastMiddleEnd = $groups >= 2 ? $groups - 1 : $groups;
+
+        $best = null;
+        $bestScore = [PHP_INT_MAX, PHP_INT_MAX, PHP_INT_MAX];
+        for ($i = 1; $i <= $lastHubEnd; $i++) {
+            for ($j = $groups >= 3 ? $i + 1 : $i; $j <= $lastMiddleEnd; $j++) {
+                $score = [
+                    abs(3 * $prefix[$i] - $total),
+                    abs(3 * ($prefix[$j] - $prefix[$i]) - $total),
+                    abs(3 * ($total - $prefix[$j]) - $total),
+                ];
+                rsort($score);
+                // i、j 由小到大試，只有嚴格更好才換（同長度的整數陣列用 < 就是逐項比），
+                // 所以完全一樣時留下 hub 較小、再來 middle 較小的
+                if ($score < $bestScore) {
+                    $bestScore = $score;
+                    $best = [$i, $j];
+                }
+            }
+        }
+
+        return $best ?? [0, 0];
     }
 
     /**

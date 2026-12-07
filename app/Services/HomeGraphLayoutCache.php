@@ -64,7 +64,7 @@ final class HomeGraphLayoutCache
     /**
      * 目前的版面，必要時先重算。單位 pt，原點在左上角、y 向下，形狀見 `HomeGraphLayout::layout()`。
      *
-     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     public function current(): array
     {
@@ -125,6 +125,8 @@ final class HomeGraphLayoutCache
      * `Documentation::scopeVisibleToViewer()` 沒登入的那一支，實作看 `Implementation::scopeVisibleToViewer()`
      * 沒登入的那一支，技術沒有不公開的狀態。
      * 這裡不呼叫那兩個 scope，因為它們依這次請求有沒有登入而變。
+     *
+     * 分圈只看關係數，不看節點的種類或分類，所以技術換分類、分類改名都不會讓座標變，也就不進指紋。
      *
      * @return array{nodes: list<string>, edges: list<array{0: string, 1: string}>}
      */
@@ -194,7 +196,7 @@ final class HomeGraphLayoutCache
     /**
      * 快取裡的版面；沒有，或形狀不對（例如換了格式的舊值）就當作沒有。
      *
-     * @return array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}|null
+     * @return array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}|null
      */
     private function cachedLayout(): ?array
     {
@@ -212,8 +214,8 @@ final class HomeGraphLayoutCache
     }
 
     /**
-     * @param  array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}  $cached
-     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
+     * @param  array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}  $cached
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     private function withoutFingerprint(array $cached): array
     {
