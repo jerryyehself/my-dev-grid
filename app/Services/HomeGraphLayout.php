@@ -16,8 +16,9 @@ namespace App\Services;
  * 另一端有幾個。節點依關係數由多到少排，切成三組，每組的目標人數是總數的三分之一：關係最多的一組是
  * `hub`，其次是 `middle`，最少的是 `outer`。沒有固定的關係數門檻，門檻跟著資料走。
  * 關係數相同的節點一定在同一圈，所以切點只能落在關係數改變的地方，兩個切點要選讓三圈人數離三分之一
- * 最遠的那一圈差距最小；差距一樣時選 `hub` 較小的，再一樣選 `middle` 較小的（見 `cutPoints()`）。
- * 關係最多的一組一定在 `hub`，最少的一組一定在 `outer`：關係數全部一樣時只有 `hub` 一圈，只有兩種時 `middle` 留空。
+ * 的差距最平均（由最遠的一圈比起，見 `cutPoints()`）；完全一樣時選 `hub` 較小的，再一樣選 `middle` 較小的。
+ * 關係最多的一組一定在 `hub`，最少的一組一定在 `outer`：關係數全部一樣時只有 `hub` 一圈，
+ * 只有兩種時 `middle` 留空，三種以上時三圈都有節點。
  * 沒有節點的圈不排，剩下的圈照順序由內往外用起始半徑。圈不代表節點種類，種類由前端用節點顏色分辨。
  *
  * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是 `middle`）再多轉
@@ -222,10 +223,13 @@ final class HomeGraphLayout
     /**
      * 兩個切點：把由多到少排好的關係數分組切成三段（`hub`、`middle`、`outer`）。回傳 `[hub 的組數, hub 加 middle 的組數]`，
      * 也就是 `hub` 是前 `$hubEnd` 組、`middle` 是接著到 `$middleEnd` 為止、`outer` 是其餘。
-     * 關係最多的一組一定在 `hub`，關係最少的一組（有兩組以上時）一定在 `outer`；只有 `middle` 可以沒有任何一組。
-     * 所以只有一組時全部在 `hub`，只有兩組時高的在 `hub`、低的在 `outer`。
-     * 目標是三圈各佔 n/3 人（n 是總數）；每一種切法看三圈的人數離 n/3 最遠的差距，取最小的。
-     * 差距一樣時，`hub` 人數少的優先，再一樣 `middle` 人數少的優先，所以結果是唯一的。
+     * 關係最多的一組一定在 `hub`，關係最少的一組（有兩組以上時）一定在 `outer`，有三組以上時 `middle` 也不空；
+     * 這些限制寫在迴圈的範圍裡。所以只有一組時全部在 `hub`，只有兩組時高的在 `hub`、低的在 `outer`，只有這兩種情況 `middle` 是空的。
+     *
+     * 目標是三圈各佔 n/3 人（n 是總數）。每一種切法算三圈人數離 n/3 的差距，由大到小排好，
+     * 逐項比較（先比最遠的那一圈，一樣再比第二遠的，再比第三），取最小的：不只讓最遠的一圈盡量近，
+     * 被迫很大的那一圈（例如關係數最少的一大組）決定了最大差距時，其餘兩圈仍盡量平均。
+     * 完全一樣時，`hub` 人數少的優先，再一樣 `middle` 人數少的優先，所以結果是唯一的。
      *
      * 比較時差距乘三（`|3·人數 - n|`），不用除法，沒有浮點誤差。
      *
@@ -241,17 +245,23 @@ final class HomeGraphLayout
         }
 
         $groups = count($sizes);
+        // hubEnd：hub 至少一組；有三組以上時要留給 middle 與 outer 各至少一組
+        $lastHubEnd = $groups >= 3 ? $groups - 2 : 1;
+        // middleEnd：有兩組以上時 outer 至少一組；有三組以上時 middle 至少一組
+        $lastMiddleEnd = $groups >= 2 ? $groups - 1 : $groups;
+
         $best = null;
-        $bestScore = PHP_INT_MAX;
-        for ($i = 1; $i <= $groups; $i++) {
-            for ($j = $i; $j <= max($i, $groups - 1); $j++) {
-                $score = max(
+        $bestScore = [PHP_INT_MAX, PHP_INT_MAX, PHP_INT_MAX];
+        for ($i = 1; $i <= $lastHubEnd; $i++) {
+            for ($j = $groups >= 3 ? $i + 1 : $i; $j <= $lastMiddleEnd; $j++) {
+                $score = [
                     abs(3 * $prefix[$i] - $total),
                     abs(3 * ($prefix[$j] - $prefix[$i]) - $total),
                     abs(3 * ($total - $prefix[$j]) - $total),
-                );
-                // i、j 由小到大試，只有嚴格更好才換，所以平手時留下 hub 較小、再來 middle 較小的
-                // （i 從 1 起：hub 不空；j 最多到最後一組之前：有兩組以上時 outer 不空）
+                ];
+                rsort($score);
+                // i、j 由小到大試，只有嚴格更好才換（同長度的整數陣列用 < 就是逐項比），
+                // 所以完全一樣時留下 hub 較小、再來 middle 較小的
                 if ($score < $bestScore) {
                     $bestScore = $score;
                     $best = [$i, $j];

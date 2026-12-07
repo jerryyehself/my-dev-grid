@@ -342,24 +342,39 @@ class HomeGraphLayoutTest extends TestCase
             $this->assertCount(1, $keys, "關係數 {$degree} 的節點要在同一圈");
         }
 
-        // 獨立算最佳的切法：用 n/3 的三倍整數比較。hub 不空；有兩組以上時 outer 也不空
+        // 獨立算最佳的切法：三圈差距（|3·人數 - n|）由大到小排好，逐項比較，取最小的。
+        // hub 不空；有兩組以上時 outer 也不空（middle 空不空由結果決定，不事先限制）
         $sizes = array_count_values($degreeOf);
         krsort($sizes);
         $sizes = array_values($sizes);
         $n = count($nodes);
-        $best = PHP_INT_MAX;
+        $best = [PHP_INT_MAX, PHP_INT_MAX, PHP_INT_MAX];
         for ($i = 1; $i <= count($sizes); $i++) {
             for ($j = $i; $j <= max($i, count($sizes) - 1); $j++) {
                 $hub = array_sum(array_slice($sizes, 0, $i));
                 $middle = array_sum(array_slice($sizes, $i, $j - $i));
-                $best = min($best, max(abs(3 * $hub - $n), abs(3 * $middle - $n), abs(3 * ($n - $hub - $middle) - $n)));
+                $score = [abs(3 * $hub - $n), abs(3 * $middle - $n), abs(3 * ($n - $hub - $middle) - $n)];
+                rsort($score);
+                if ($score < $best) {
+                    $best = $score;
+                }
             }
         }
         $counts = [];
         foreach (HomeGraphLayout::RING_KEYS as $key) {
             $counts[$key] = count($byRing[$key] ?? []);
         }
-        $this->assertSame($best, max(array_map(fn (int $c) => abs(3 * $c - $n), $counts)), '三圈人數離平均最遠的差距要是最小的');
+        $actual = array_map(fn (int $c) => abs(3 * $c - $n), array_values($counts));
+        rsort($actual);
+        $this->assertSame($best, $actual, '三圈人數離平均的差距，由最遠的一圈比起，要是最小的');
+        // hub 不空；兩組以上時 outer 不空；三組以上時 middle 也不空，middle 只在兩組以下是空的
+        $this->assertGreaterThan(0, $counts['hub']);
+        if (count($sizes) >= 2) {
+            $this->assertGreaterThan(0, $counts['outer']);
+        }
+        if (count($sizes) >= 3) {
+            $this->assertGreaterThan(0, $counts['middle']);
+        }
 
         return $counts;
     }
@@ -382,6 +397,7 @@ class HomeGraphLayoutTest extends TestCase
             '只有一組，全部在 hub' => [[[7, 4]], [7, 0, 0]],
             '兩邊的組都很小，中間一大組' => [[[5, 4], [20, 2], [5, 0]], [5, 20, 5]],
             '關係最多的組很小，仍是 hub' => [[[3, 2], [30, 1], [30, 0]], [3, 30, 30]],
+            '最後一組被迫很大，hub 與 middle 仍平均' => [[[6, 4], [6, 3], [6, 2], [6, 1], [44, 0]], [12, 12, 44]],
         ];
     }
 
@@ -399,6 +415,26 @@ class HomeGraphLayoutTest extends TestCase
 
         $counts = $this->assertDegreeSplit($layout, $nodes, $edges);
         $this->assertSame($expected, array_values($counts));
+    }
+
+    #[TestDox('三種關係數時 middle 不留空：[4, 1, 1] 切成 4、1、1')]
+    public function test_three_degree_kinds_never_leave_the_middle_ring_empty()
+    {
+        // 4 個關係數 3、1 個關係數 2（v）、1 個沒有邊（y）：K5 拿掉 v-a、v-b、c-d 三條邊
+        $nodes = $this->nodes(['technique' => 6]);
+        $edges = [
+            $this->edge('technique-1', 'technique-4'), $this->edge('technique-1', 'technique-5'),
+            $this->edge('technique-2', 'technique-3'), $this->edge('technique-2', 'technique-4'), $this->edge('technique-2', 'technique-5'),
+            $this->edge('technique-3', 'technique-4'), $this->edge('technique-3', 'technique-5'),
+        ];
+        // 夾具本身：關係數 2 的是 technique-1，關係數 3 的是 2 到 5，technique-6 沒有邊
+        $this->assertSame([2, 3, 3, 3, 3, 0], array_map(fn (int $i) => $this->degree($edges, "technique-{$i}"), range(1, 6)));
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $counts = $this->assertDegreeSplit($layout, $nodes, $edges);
+        $this->assertSame([4, 1, 1], array_values($counts));
+        $this->assertSame(['technique-1'], $this->idsByRing($layout)['middle']);
     }
 
     /** @return array<string, array{0: int, 1: list<int>}> 組數（每組兩個節點）、切出來的三圈人數 */
