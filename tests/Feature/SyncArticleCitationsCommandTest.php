@@ -11,6 +11,7 @@ use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\TestDox;
 use RuntimeException;
 use Tests\Concerns\CapturesSecurityEvents;
@@ -216,6 +217,79 @@ class SyncArticleCitationsCommandTest extends TestCase
                 ['引用邊', 142, 142, 0, 0],
             ])
             ->assertSuccessful();
+    }
+
+    #[TestDox('--refresh-titles：備案標題換成官方標題，--dry-run 只印不寫，後台改過與作者指定的不抓')]
+    public function test_refresh_titles(): void
+    {
+        $first = $this->article([
+            '- A：https://example.com/a',
+            '- B：https://example.com/b',
+            '- https://example.com/c',
+            '- [D](https://example.com/d "作者的 D")',
+            '- E：https://example.com/e',
+            '- F：https://example.com/f',
+            '- G：https://example.com/g',
+        ], Documentation::STATUS_PUBLISHED);
+        $this->article(['- F 的另一種說法：https://www.example.com/f/'], Documentation::STATUS_DRAFT);
+        // 引文功能剛上線時的樣子：建文件時沒抓標題（測試預設不送請求），標題是說明或網址
+        $this->artisan('articles:sync-citations')->assertSuccessful();
+        $ids = Documentation::whereNotNull('citation_key')->pluck('id', 'citation_key');
+        Documentation::findOrFail($ids['example.com/e'])->update(['title' => '後台改的 E']);
+        Documentation::findOrFail($ids['example.com/g'])->delete();
+        // 標題剛好是另一篇文章的說明：也算備案
+        Documentation::findOrFail($ids['example.com/f'])->update(['title' => 'F 的另一種說法']);
+
+        $page = fn (string $title) => Http::response("<title>{$title}</title>", 200, ['Content-Type' => 'text/html']);
+        $this->fakeCitationTitlePages([
+            'example.com/a' => $page('官方 A'),
+            'example.com/b' => Http::response('', 404),
+            'example.com/c' => $page('官方 C'),
+            'example.com/d' => $page('不該抓 D'),
+            'example.com/e' => $page('不該抓 E'),
+            'example.com/f' => $page('官方 F'),
+            'example.com/g' => $page('不該抓 G'),
+        ]);
+        $expected = [
+            [$ids['example.com/a'], 'A', '官方 A'],
+            [$ids['example.com/c'], 'https://example.com/c', '官方 C'],
+            [$ids['example.com/f'], 'F 的另一種說法', '官方 F'],
+        ];
+        $before = $this->dump();
+
+        $this->artisan('articles:sync-citations', ['--dry-run' => true, '--refresh-titles' => true])
+            ->expectsTable(['文件 id', '原本的標題', '新的標題'], $expected)
+            ->expectsOutputToContain('改了 3 個文件的標題')
+            ->assertSuccessful();
+        $this->assertSame($before, $this->dump());
+
+        $this->artisan('articles:sync-citations', ['--refresh-titles' => true])
+            ->expectsTable(['文件 id', '原本的標題', '新的標題'], $expected)
+            ->assertSuccessful();
+
+        $titles = Documentation::withTrashed()->whereNotNull('citation_key')->orderBy('citation_key')->pluck('title', 'citation_key')->all();
+        $this->assertSame([
+            'example.com/a' => '官方 A',
+            'example.com/b' => 'B',
+            'example.com/c' => '官方 C',
+            'example.com/d' => '作者的 D',
+            'example.com/e' => '後台改的 E',
+            'example.com/f' => '官方 F',
+            'example.com/g' => 'G',
+        ], $titles);
+        $fetched = collect(Http::recorded())->map(fn (array $pair) => $pair[0]->url())->unique()->sort()->values()->all();
+        $this->assertSame(['https://example.com/a', 'https://example.com/b', 'https://example.com/c', 'https://example.com/f'], $fetched);
+        $this->assertSame(1, $first->fresh()->status);
+
+        // --dry-run 與實際執行各抓一次那 4 頁
+        $this->assertCount(8, Http::recorded());
+
+        // 重跑：已經是官方標題的不再抓，只剩抓不到的 B 再試一次
+        $this->artisan('articles:sync-citations', ['--refresh-titles' => true])
+            ->expectsOutputToContain('改了 0 個文件的標題')
+            ->assertSuccessful();
+        $this->assertSame('https://example.com/b', Http::recorded()->last()[0]->url());
+        $this->assertCount(9, Http::recorded());
     }
 
     private function assertThrowsWithMessage(callable $run, string $message): void

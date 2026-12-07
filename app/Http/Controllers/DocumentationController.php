@@ -48,7 +48,7 @@ class DocumentationController extends Controller
 
     #[Endpoint(
         title: '建立文件',
-        description: '建立一篇文件，並可同時指定關聯的技術與實作。需要登入並有建立權限。分類是文章（post）時，內文會一併切成段落單位，來源節列的網址會建成被引用的文件並連過去；標題行尾的 {#id} 有重複或太長時回 422，文件不會建立。',
+        description: '建立一篇文件，並可同時指定關聯的技術與實作。需要登入並有建立權限。分類是文章（post）時，內文會一併切成段落單位，來源節列的網址會建成被引用的文件並連過去，新建的文件標題用那一頁的官方標題（建立時抓取，抓不到用連結文字）；標題行尾的 {#id} 有重複或太長時回 422，文件不會建立。',
     )]
     public function store(StoreDocumentationRequest $request)
     {

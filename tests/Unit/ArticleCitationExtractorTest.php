@@ -391,6 +391,64 @@ class ArticleCitationExtractorTest extends TestCase
         }
     }
 
+    // ---- 作者指定的標題 ----
+
+    /**
+     * @return array<string, array{string, list<string|null>}>
+     */
+    public static function titleProvider(): array
+    {
+        return [
+            '雙引號' => ['- [說明](https://example.com/a "官方標題")', ['官方標題']],
+            '單引號' => ["- [說明](https://example.com/a '官方標題')", ['官方標題']],
+            '括號' => ['- [說明](https://example.com/a (官方標題))', ['官方標題']],
+            '角括號網址後面接標題' => ['- [說明](<https://example.com/a> "官方標題")', ['官方標題']],
+            '跳脫的引號還原' => ['- [說明](https://example.com/a "他說 \"好\"")', ['他說 "好"']],
+            '實體字元還原' => ['- [說明](https://example.com/a "A &amp; B")', ['A & B']],
+            '空白與換行收成一格' => ["- [說明](https://example.com/a \"  第一行\n  第二行  \")", ['第一行 第二行']],
+            '行內程式碼照原樣' => ['- [說明](https://example.com/a "用 `fetch` 抓")', ['用 `fetch` 抓']],
+            '空的標題等於沒寫' => ['- [說明](https://example.com/a "")', [null]],
+            '只有空白等於沒寫' => ['- [說明](https://example.com/a "   ")', [null]],
+            '沒寫' => ['- [說明](https://example.com/a)', [null]],
+            '裸網址後面的引號不是標題' => ['- 說明：https://example.com/a "不是標題"', [null]],
+            '同一行兩個連結各自的標題' => ['- [a](https://example.com/a "甲") [b](https://example.com/b)', ['甲', null]],
+        ];
+    }
+
+    /**
+     * @param  list<string|null>  $expected
+     */
+    #[DataProvider('titleProvider')]
+    #[TestDox('連結的 title 是作者指定的標題')]
+    public function test_titles(string $content, array $expected): void
+    {
+        $this->assertSame($expected, array_column($this->extractor()->extract($this->inSources($content)), 'title'));
+    }
+
+    #[TestDox('同一個網址寫了好幾次：留下那筆沒寫標題時用其他筆的')]
+    public function test_title_of_duplicates(): void
+    {
+        $archive = 'https://web.archive.org/web/2024/https://example.com/a';
+
+        // 留下第一筆；第一筆沒寫，用後面那筆的
+        $this->assertSame(['後面寫的'], array_column($this->extractor()->extract($this->inSources(
+            "- [a](https://example.com/a)\n- [a 再一次](https://www.example.com/a/ \"後面寫的\")"
+        )), 'title'));
+        // 兩筆都寫了：用留下的第一筆的
+        $this->assertSame(['先寫的'], array_column($this->extractor()->extract($this->inSources(
+            "- [a](https://example.com/a \"先寫的\")\n- [a](https://example.com/a \"後寫的\")"
+        )), 'title'));
+        // 存檔網址先出現而且有標題、原網址在後面沒寫：留原網址，標題用存檔網址那筆的
+        $citations = $this->extractor()->extract($this->inSources("- [存檔]({$archive} \"存檔上的標題\")\n- 原文：https://example.com/a"));
+        $this->assertSame([['https://example.com/a', '存檔上的標題']], array_map(fn (array $c) => [$c['url'], $c['title']], $citations));
+    }
+
+    #[TestDox('圖片連結的標題不收')]
+    public function test_image_titles_are_ignored(): void
+    {
+        $this->assertSame([], $this->extractor()->extract($this->inSources('- ![圖](https://example.com/a.png "圖的標題")')));
+    }
+
     // ---- 去重的鍵 ----
 
     /**
@@ -497,7 +555,7 @@ class ArticleCitationExtractorTest extends TestCase
         $archive = 'https://web.archive.org/web/20241207133228/https://www.example.com/a';
 
         $this->assertSame(
-            [['url' => $archive, 'key' => 'example.com/a', 'line' => 5, 'label' => '存檔']],
+            [['url' => $archive, 'key' => 'example.com/a', 'line' => 5, 'label' => '存檔', 'title' => null]],
             $this->extractor()->extract($this->inSources("- 存檔：{$archive}")),
         );
     }
@@ -600,7 +658,7 @@ class ArticleCitationExtractorTest extends TestCase
         $wikipedia = array_values(array_filter($citations, fn (array $citation) => str_contains($citation['url'], 'wikipedia.org')));
 
         $this->assertSame(
-            [['url' => 'https://en.wikipedia.org/wiki/Isotype_(picture_language)', 'key' => 'en.wikipedia.org/wiki/Isotype_(picture_language)', 'line' => 105, 'label' => 'Isotype (picture language)（Wikipedia）']],
+            [['url' => 'https://en.wikipedia.org/wiki/Isotype_(picture_language)', 'key' => 'en.wikipedia.org/wiki/Isotype_(picture_language)', 'line' => 105, 'label' => 'Isotype (picture language)（Wikipedia）', 'title' => null]],
             $wikipedia,
         );
         $this->assertSame('https://doi.org/10.1145/800049.801816', $citations[0]['url']);

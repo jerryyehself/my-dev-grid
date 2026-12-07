@@ -24,9 +24,15 @@ namespace App\Services;
  *   全形標點（`（）。，；：、`）與空白、`<`、`>`、反引號、`|` 一律截斷。`|` 是表格的欄位分隔，RFC 3986 也不允許它
  *   不經編碼出現在網址裡。`&amp;` 這類實體字元跟連結的目的地一樣先還原（`&amp;` → `&`）。
  *
- * 每個網址另外附一個說明（`label`），建文件時當標題用：`[說明](網址)` 是連結文字；裸網址是同一行裡、
+ * 每個網址另外附一個說明（`label`）：`[說明](網址)` 是連結文字；裸網址是同一行裡、
  * 網址前面那段文字（從行首的清單符號、前一個網址、`；` 或 `|` 之後算起），去掉前後的 `：`、`；` 這類分隔符號。
- * 前面沒有文字時是 null。
+ * 前面沒有文字時是 null。說明是作者自由寫的文字，建文件時只在抓不到官方標題時才拿來當標題（`ArticleCitationLinker`）。
+ *
+ * 作者指定的標題（`title`）：連結寫成 `[說明](網址 "標題")`，就是 CommonMark 連結的 title，
+ * 也可以用 `'標題'` 或 `(標題)` 包，裡面的 `\"` 這類跳脫與 `&amp;` 實體字元會還原，空白收成一格。
+ * 被引用的那一頁抓不到標題、或抓到的不對時用它，它比自動抓的優先。前端不顯示連結的 title，寫了不影響內文。
+ * 裸網址沒有這個寫法，要指定標題就改寫成連結。沒寫、或包起來的內容只有空白時是 null。
+ * 同一篇文章裡同一個網址寫了好幾次時，用留下來的那一筆的；那一筆沒寫，再用其他筆最先寫的。
  *
  * 只收 `http`、`https`，其他（`mailto:`、`javascript:`、相對路徑、`https://` 後面沒有網域）不算。
  *
@@ -65,17 +71,19 @@ final class ArticleCitationExtractor
     /**
      * 這篇文章引用的網址，`key` 相同的只留一個（寫了原網址又寫存檔網址時留原網址），照第一次出現的順序。
      *
-     * @return list<array{url: string, key: string, line: int, label: string|null}>
+     * @return list<array{url: string, key: string, line: int, label: string|null, title: string|null}>
      */
     public function extract(string $body): array
     {
         $citations = [];
         $positions = [];
         $archived = [];
+        $titles = [];
 
         foreach ($this->extractAll($body) as $found) {
             $key = $found['key'];
-            $citation = ['url' => $found['url'], 'key' => $key, 'line' => $found['line'], 'label' => $found['label']];
+            $citation = ['url' => $found['url'], 'key' => $key, 'line' => $found['line'], 'label' => $found['label'], 'title' => $found['title']];
+            $titles[$key] ??= $found['title'];
 
             if (! isset($positions[$key])) {
                 $positions[$key] = count($citations);
@@ -88,13 +96,18 @@ final class ArticleCitationExtractor
             }
         }
 
+        // 留下來的那一筆沒寫標題時，用同一個網址其他筆最先寫的
+        foreach ($citations as $i => $citation) {
+            $citations[$i]['title'] ??= $titles[$citation['key']];
+        }
+
         return $citations;
     }
 
     /**
      * 來源節裡每一個出現的網址，不去重，照出現的順序。`archived` 是這個網址本身是存檔服務的網址。
      *
-     * @return list<array{url: string, key: string, line: int, archived: bool, label: string|null}>
+     * @return list<array{url: string, key: string, line: int, archived: bool, label: string|null, title: string|null}>
      */
     public function extractAll(string $body): array
     {
@@ -118,7 +131,7 @@ final class ArticleCitationExtractor
             foreach ($matches[0] as [$raw, $offset]) {
                 // 先還原實體字元再收尾：`&amp;` 結尾的分號不是網址的標點
                 $url = html_entity_decode($raw, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-                $candidates[] = ['url' => $this->trimTrailing($url), 'offset' => $offset, 'end' => $offset + strlen($raw), 'bare' => true];
+                $candidates[] = ['url' => $this->trimTrailing($url), 'offset' => $offset, 'end' => $offset + strlen($raw), 'bare' => true, 'title' => null];
             }
         }
         usort($candidates, fn (array $a, array $b) => $a['offset'] <=> $b['offset']);
@@ -130,7 +143,7 @@ final class ArticleCitationExtractor
             $previousEnd = $candidate['end'];
             $normalised = $this->normalise($candidate['url']);
             if ($normalised !== null) {
-                $found[] = $normalised + ['line' => substr_count($text, "\n", 0, $candidate['offset']) + 1, 'label' => $label];
+                $found[] = $normalised + ['line' => substr_count($text, "\n", 0, $candidate['offset']) + 1, 'label' => $label, 'title' => $candidate['title']];
             }
         }
 
@@ -259,9 +272,9 @@ final class ArticleCitationExtractor
     /**
      * 找出 `[文字](目的地)` 的目的地，回傳 http(s) 網址的候選與「把整個連結（含文字）換成空白」之後的內文，
      * 之後的裸網址掃描不會重複算到連結文字裡的網址。圖片連結只換成空白，不收。
-     * 說明（連結文字）從 `$labelSource` 的同一個位置取。
+     * 說明（連結文字）與作者指定的標題（連結的 title）從 `$labelSource` 的同一個位置取。
      *
-     * @return array{0: list<array{url: string, offset: int, end: int, label: string|null}>, 1: string}
+     * @return array{0: list<array{url: string, offset: int, end: int, label: string|null, title: string|null}>, 1: string}
      */
     private function inlineLinks(string $text, string $labelSource): array
     {
@@ -289,6 +302,7 @@ final class ArticleCitationExtractor
                     'offset' => $destination['offset'],
                     'end' => $destination['end'],
                     'label' => $this->cleanLabel(substr($labelSource, $open + 1, $close - $open - 1)),
+                    'title' => $destination['title'] === null ? null : $this->cleanTitle(substr($labelSource, $destination['title'][0], $destination['title'][1])),
                 ];
             }
             $length = $destination['end'] - $open;
@@ -335,7 +349,9 @@ final class ArticleCitationExtractor
      * 照 CommonMark 解析 `(` 之後的目的地與選填的標題，直到收尾的 `)`。解析不出來（括號沒配對、
      * 目的地後面接了不是標題的東西）就回傳 null，這段文字不是連結。
      *
-     * @return array{url: string, offset: int, end: int}|null `end` 是收尾 `)` 的下一個位置
+     * 回傳的 `end` 是收尾 `)` 的下一個位置；`title` 是標題（不含包住它的引號或括號）的起點與長度，沒有標題是 null。
+     *
+     * @return array{url: string, offset: int, end: int, title: array{0: int, 1: int}|null}|null
      */
     private function linkDestination(string $text, int $position): ?array
     {
@@ -389,6 +405,7 @@ final class ArticleCitationExtractor
 
         $spaces = strspn($text, " \t\n", $position);
         $next = $position + $spaces;
+        $title = null;
 
         if ($spaces > 0 && $next < $length && in_array($text[$next], ['"', "'", '('], true)) {
             $closing = $text[$next] === '(' ? ')' : $text[$next];
@@ -400,6 +417,7 @@ final class ArticleCitationExtractor
             if ($i >= $length) {
                 return null;
             }
+            $title = [$next + 1, $i - $next - 1];
             $next = $i + 1 + strspn($text, " \t\n", $i + 1);
         }
 
@@ -409,7 +427,20 @@ final class ArticleCitationExtractor
 
         $url = (string) preg_replace('/\\\\([!-\/:-@\[-`{-~])/', '$1', $raw);
 
-        return ['url' => html_entity_decode($url, ENT_QUOTES | ENT_HTML5, 'UTF-8'), 'offset' => $offset, 'end' => $next + 1];
+        return ['url' => html_entity_decode($url, ENT_QUOTES | ENT_HTML5, 'UTF-8'), 'offset' => $offset, 'end' => $next + 1, 'title' => $title];
+    }
+
+    /**
+     * 連結的 title 照 CommonMark 還原：反斜線跳脫的標點換回標點、實體字元還原；再把空白（含換行）收成一格，
+     * 去掉前後的空白。剩下空字串是 null（`""` 等於沒寫）。
+     */
+    private function cleanTitle(string $raw): ?string
+    {
+        $title = (string) preg_replace('/\\\\([!-\/:-@\[-`{-~])/', '$1', $raw);
+        $title = html_entity_decode($title, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $title = trim((string) preg_replace('/\s+/u', ' ', $title));
+
+        return $title === '' ? null : $title;
     }
 
     /**
