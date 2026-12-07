@@ -152,26 +152,30 @@ class SaveReposDataService
     public const IGNORED_LANGUAGES = ['hack'];
 
     /**
-     * Technique 的官方文件網站 URL，以其 title 小寫為 key（自 2026-09-30 起以不分大小寫的方式查找，
+     * Technique 的官方文件網站：網址與文件標題，以其 title 小寫為 key（自 2026-09-30 起以不分大小寫的方式查找，
      * 那時 topic 的變體開始解析成 `Vue` 之類的標準名稱）。
+     *
+     * 標題是網站自己用的名稱，取自那一頁的 `og:title`、`<title>`、`og:site_name` 或 `application-name`
+     * （2026-12 核對）：選講整個網站或整份文件的那一個，不用某一個子頁面的標題（laravel.com/docs 會轉到安裝那一頁），
+     * 也不帶會變的版本號（Python、Flask）。寫死在這裡而不是每天去抓：每天同步不用連到這些網站，標題也不會跟著改版跳動。
      */
     private const OFFICIAL_DOCS = [
-        'vue' => 'https://vuejs.org/',
-        'vuejs' => 'https://vuejs.org/',
-        'react' => 'https://react.dev/',
-        'angular' => 'https://angular.dev/',
-        'laravel' => 'https://laravel.com/docs',
-        'symfony' => 'https://symfony.com/doc/current/index.html',
-        'django' => 'https://docs.djangoproject.com/',
-        'flask' => 'https://flask.palletsprojects.com/',
-        'rails' => 'https://guides.rubyonrails.org/',
-        'spring' => 'https://spring.io/docs',
-        'php' => 'https://www.php.net/docs.php',
-        'javascript' => 'https://developer.mozilla.org/en-US/docs/Web/JavaScript',
-        'typescript' => 'https://www.typescriptlang.org/docs/',
-        'python' => 'https://docs.python.org/3/',
-        'ruby' => 'https://www.ruby-lang.org/en/documentation/',
-        'java' => 'https://docs.oracle.com/en/java/',
+        'vue' => ['https://vuejs.org/', 'Vue.js'],
+        'vuejs' => ['https://vuejs.org/', 'Vue.js'],
+        'react' => ['https://react.dev/', 'React'],
+        'angular' => ['https://angular.dev/', 'Angular'],
+        'laravel' => ['https://laravel.com/docs', 'Laravel'],
+        'symfony' => ['https://symfony.com/doc/current/index.html', 'Symfony Documentation'],
+        'django' => ['https://docs.djangoproject.com/', 'Django documentation'],
+        'flask' => ['https://flask.palletsprojects.com/', 'Flask Documentation'],
+        'rails' => ['https://guides.rubyonrails.org/', 'Ruby on Rails Guides'],
+        'spring' => ['https://spring.io/docs', 'Spring'],
+        'php' => ['https://www.php.net/docs.php', 'PHP: Documentation'],
+        'javascript' => ['https://developer.mozilla.org/en-US/docs/Web/JavaScript', 'JavaScript | MDN'],
+        'typescript' => ['https://www.typescriptlang.org/docs/', 'TypeScript: The starting point for learning TypeScript'],
+        'python' => ['https://docs.python.org/3/', 'Python documentation'],
+        'ruby' => ['https://www.ruby-lang.org/en/documentation/', 'Documentation | Ruby'],
+        'java' => ['https://docs.oracle.com/en/java/', 'Java Documentation'],
     ];
 
     /**
@@ -537,10 +541,13 @@ class SaveReposDataService
     /**
      * 若 $technique 有已知的官方文件網站（OFFICIAL_DOCS），就找出或建立一筆 Documentation（type: sourcesite），
      * 並透過 `specs` 連到 $technique。不在對照表中的 Technique 不做任何事。
+     *
+     * 以前建的這種文件標題是「{技術} 官方文件」，現在改用網站自己的名稱（OFFICIAL_DOCS）。既有的那幾筆在同步時
+     * 順便改名，只改標題還是舊規則產生的（見 isLegacyOfficialTitle()），站主在後台改過的不動。
      */
     private function link_official_docs(Technique $technique, int $specsRelationId): void
     {
-        $url = self::OFFICIAL_DOCS[mb_strtolower($technique->title)] ?? null;
+        [$url, $title] = self::OFFICIAL_DOCS[mb_strtolower($technique->title)] ?? [null, null];
 
         if (! $url) {
             return;
@@ -550,10 +557,17 @@ class SaveReposDataService
             ['url' => $url],
             [
                 'type' => $this->scope_id('sourcesite'),
-                'title' => "{$technique->title} 官方文件",
+                'title' => $title,
                 'status' => 1,
             ]
         );
+
+        if ($documentation->title !== $title && self::isLegacyOfficialTitle((string) $documentation->title, $url)) {
+            // 用 save()：後台稽核紀錄與 model 事件照常
+            $documentation->title = $title;
+            $documentation->save();
+            Log::info('官方文件：標題改成網站自己的名稱。', ['documentation_id' => $documentation->id]);
+        }
 
         // 已經用 specs（或沿改用解析後就是這次述詞的舊述詞）連著就不動。syncWithoutDetaching() 只用
         // technique_id 比對，述詞棄用後會把舊邊的 relation_id 就地改寫成改用對象，原本主張的述詞
@@ -570,6 +584,19 @@ class SaveReposDataService
         $documentation->techniques()->syncWithoutDetaching([
             $technique->id => ['relation_id' => $specsRelationId],
         ]);
+    }
+
+    /**
+     * 標題是不是舊規則產生的「{技術} 官方文件」：技術名稱（不分大小寫）是 OFFICIAL_DOCS 裡對到同一個網址的 key。
+     * 只認這個樣子：站主在後台改過的標題，除非剛好改成跟舊規則一模一樣，不會被改掉。
+     */
+    private static function isLegacyOfficialTitle(string $title, string $url): bool
+    {
+        if (preg_match('/^(.+) 官方文件$/u', $title, $match) !== 1) {
+            return false;
+        }
+
+        return (self::OFFICIAL_DOCS[mb_strtolower($match[1])][0] ?? null) === $url;
     }
 
     private function scope_id(string $name): int
