@@ -55,8 +55,11 @@ class DocumentationController extends Controller
         $this->authorize('create', Documentation::class);
 
         $data = $request->validated();
+        $citationTitles = Documentation::isArticleType($data['type'] ?? null)
+            ? $this->citationLinker->prefetchTitles([(string) ($data['body'] ?? '')])
+            : [];
 
-        $documentation = DB::transaction(function () use ($data) {
+        $documentation = DB::transaction(function () use ($data, $citationTitles) {
             $documentation = Documentation::create(Arr::except($data, ['techniques', 'implementations']));
 
             if (isset($data['techniques'])) {
@@ -65,7 +68,7 @@ class DocumentationController extends Controller
             if (isset($data['implementations'])) {
                 $this->syncPivot($documentation->implementations(), $data['implementations']);
             }
-            $this->syncArticleContent($documentation);
+            $this->syncArticleContent($documentation, $citationTitles);
 
             return $documentation;
         });
@@ -99,8 +102,14 @@ class DocumentationController extends Controller
         $this->authorize('update', $documentation);
 
         $data = $request->validated();
+        // 內文或分類要變、而且改完是文章，才會同步引用：先在 transaction 外抓好新來源的標題
+        $body = array_key_exists('body', $data) ? (string) $data['body'] : (string) $documentation->body;
+        $type = $data['type'] ?? $documentation->type;
+        $citationTitles = Documentation::isArticleType($type) && ($body !== (string) $documentation->body || (int) $type !== (int) $documentation->type)
+            ? $this->citationLinker->prefetchTitles([$body])
+            : [];
 
-        $isUpdated = DB::transaction(function () use ($data, $documentation) {
+        $isUpdated = DB::transaction(function () use ($data, $documentation, $citationTitles) {
             $isUpdated = $documentation->update(Arr::except($data, ['techniques', 'implementations']));
 
             if (isset($data['techniques'])) {
@@ -109,7 +118,7 @@ class DocumentationController extends Controller
             if (isset($data['implementations'])) {
                 $this->syncPivot($documentation->implementations(), $data['implementations']);
             }
-            $this->syncArticleContent($documentation);
+            $this->syncArticleContent($documentation, $citationTitles);
 
             return $isUpdated;
         });
@@ -146,10 +155,14 @@ class DocumentationController extends Controller
      * 新增，或更新時內文或分類變了才同步：只改標題等欄位時不動；分類改成文章時，
      * 內文沒變也要做一次。不是文章的文件不切段，也不讀引用。
      * 引用的警告（網址太長、對到已刪除的文件）不回給後台：回應沒有放警告的欄位，網址太長另外有記 log。
+     * 新建的被引用文件用呼叫端在 transaction 外先抓好的標題（`ArticleCitationLinker::prefetchTitles()`），
+     * 不在這裡等網路。
+     *
+     * @param  array<string, string>  $citationTitles  網址 => 被引用那一頁的官方標題
      *
      * @throws ValidationException 標題行尾的 `{#id}` 重複或太長（422，文件的變更連同其他寫入一起回滾）
      */
-    private function syncArticleContent(Documentation $documentation): void
+    private function syncArticleContent(Documentation $documentation, array $citationTitles): void
     {
         if (! ($documentation->wasRecentlyCreated || $documentation->wasChanged(['body', 'type'])) || ! $documentation->isArticle()) {
             return;
@@ -161,6 +174,6 @@ class DocumentationController extends Controller
             throw ValidationException::withMessages(['body' => [$e->getMessage()]]);
         }
 
-        $this->citationLinker->sync($documentation);
+        $this->citationLinker->sync($documentation, 1, $citationTitles);
     }
 }

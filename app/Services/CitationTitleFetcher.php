@@ -2,13 +2,13 @@
 
 namespace App\Services;
 
-use Closure;
 use GuzzleHttp\Psr7\Uri;
 use GuzzleHttp\Psr7\UriResolver;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
 use Psr\Http\Message\ResponseInterface;
 use RuntimeException;
 use SimpleXMLElement;
@@ -30,18 +30,21 @@ use ValueError;
  * 抓不到（連不上、逾時、不是 200、內容太大、格式不對、找不到標題）的網址不在回傳裡，呼叫端用自己的備案，
  * 這裡不丟錯：被引用的網站掛了不能讓文章匯入失敗。
  *
- * 時間：每個請求連線 `CONNECT_TIMEOUT` 秒、整個 `TIMEOUT` 秒，轉址最多跟 `MAX_REDIRECTS` 次。
- * 網頁與 arXiv 一起送（最多 `CONCURRENCY` 個同時），最多大約 (`MAX_REDIRECTS` + 1) × `TIMEOUT` 秒
- * （網址多於 `CONCURRENCY` 個時再乘上輪數）；DOI 之後一個一個送（Crossref 不接同時的請求），每個再加同樣的上限。
+ * 時間：每個請求連線（含 DNS 查詢，由 cURL 在連線逾時內做）`CONNECT_TIMEOUT` 秒、整個 `TIMEOUT` 秒，
+ * 轉址最多跟 `MAX_REDIRECTS` 次。網頁與 arXiv 一起送（最多 `CONCURRENCY` 個同時），最多大約
+ * (`MAX_REDIRECTS` + 1) × `TIMEOUT` 秒（網址多於 `CONCURRENCY` 個時再乘上輪數）；DOI 之後一個一個送
+ * （Crossref 不接同時的請求），每個再加同樣的上限。呼叫端不要在 transaction 裡等它。
  *
  * 只連公開網路上的主機（伺服器替使用者發請求，不能被拿來打內部服務）：
- * - 只收 `http`、`https`，port 只能是預設的 80、443，網址不能帶帳號密碼。
- * - 主機名稱要有 `.`，`localhost`、`.localhost`、`.internal`、`.local` 結尾的不連。
- * - 主機名稱解析出來的每一個位址都要是公開位址（`FILTER_FLAG_GLOBAL_RANGE`，另外擋 NAT64 前綴），
- *   有一個不是就整個不連；解析不出來也不連。連線時把位址固定成檢查過的那幾個（cURL 的 `CURLOPT_RESOLVE`），
- *   檢查完到連線之間 DNS 換了答案也不會連到別處。經過 proxy 時由 proxy 解析，這一步沒有作用。
- * - 轉址不交給 HTTP client 自動跟：每一次轉址的目的地都重新檢查一次。
- * - 回應超過 `MAX_BYTES` 就放棄。
+ * - 送出之前：只收 `http`、`https`，port 只能是預設的 80、443，網址不能帶帳號密碼；主機是 IP 的要是公開位址；
+ *   主機名稱要有 `.`、結尾不能是 `.`，`localhost`、`.localhost`、`.internal`、`.local` 結尾的不連。
+ * - 連上之後、送出請求之前：cURL 的 `CURLOPT_PREREQFUNCTION` 看實際連到的位址，不是公開位址就中止
+ *   （`isPublic()`）。看的是真的連上的那個位址，DNS 在檢查與連線之間換了答案也一樣擋得到。
+ *   沒有這個選項（PHP 8.4 以前、libcurl 7.80 以前、或沒有 curl 擴充）時一個請求都不送。
+ *   經過 proxy（`HTTP_PROXY`／`HTTPS_PROXY`）時連到的是 proxy，只能確認是 proxy 本身的位址，之後由 proxy 連線。
+ * - 轉址不交給 HTTP client 自動跟：每一次轉址的目的地都重新檢查一次；`Location` 解析不出來就當抓不到。
+ * - 要求不壓縮的回應（`Accept-Encoding: identity`，也不讓 client 自己解壓縮），回應還是有壓縮的就放棄：
+ *   大小上限才算得準。回應超過 `MAX_BYTES` 就放棄。
  */
 final class CitationTitleFetcher
 {
@@ -76,9 +79,9 @@ final class CitationTitleFetcher
     private const DOI_PATTERN = '~^https?://(?:dx\.)?doi\.org/(10\.\d{4,9}/[^?#\s]+)(?:[?#].*)?$~i';
 
     /**
-     * @param  (Closure(string): list<string>)|null  $resolveHost  主機名稱 => 位址；沒給就用系統的 DNS（測試換成假的）
+     * @param  bool  $enabled  false 時一個請求都不送，每個網址都當抓不到（測試預設用這個）
      */
-    public function __construct(private readonly ?Closure $resolveHost = null) {}
+    public function __construct(private readonly bool $enabled = true) {}
 
     /**
      * @param  list<string>  $urls
@@ -87,7 +90,13 @@ final class CitationTitleFetcher
     public function fetch(array $urls): array
     {
         $urls = array_values(array_unique($urls));
-        if ($urls === []) {
+        if ($urls === [] || ! $this->enabled) {
+            return [];
+        }
+        if (! defined('CURLOPT_PREREQFUNCTION')) {
+            // 少了連線後的位址檢查，寧可不抓（見類別說明）
+            Log::warning('文章引文：這個環境的 cURL 不支援連線後的位址檢查，沒有抓被引用頁面的標題。');
+
             return [];
         }
 
@@ -144,14 +153,18 @@ final class CitationTitleFetcher
                 if ($response->redirect()) {
                     $location = $response->header('Location');
                     if ($location !== '' && $hop < self::MAX_REDIRECTS) {
-                        $job['url'] = (string) UriResolver::resolve(new Uri($job['url']), new Uri($location));
-                        $redirected[$id] = $job;
+                        try {
+                            $job['url'] = (string) UriResolver::resolve(new Uri($job['url']), new Uri($location));
+                            $redirected[$id] = $job;
+                        } catch (InvalidArgumentException) {
+                            // Location 不是合法的網址：當成抓不到，不讓例外往外丟
+                        }
                     }
 
                     continue;
                 }
                 // on_headers 已經擋過一次，這裡再看一次：不是每種 HTTP handler 都會呼叫它，也不是每次都有 Content-Length
-                if ($response->status() === 200 && self::isTextual($response->header('Content-Type')) && strlen($response->body()) <= self::MAX_BYTES) {
+                if ($response->status() === 200 && self::isAcceptable($response->toPsrResponse()) && strlen($response->body()) <= self::MAX_BYTES) {
                     $titles += $this->titlesFrom($job, $response);
                 }
             }
@@ -162,127 +175,138 @@ final class CitationTitleFetcher
     }
 
     /**
-     * 送出這一輪的請求。目的地沒過檢查的不送，結果裡沒有它。
+     * 送出這一輪的請求。目的地沒過送出前的檢查的不送，結果裡沒有它。
      *
      * @param  array<int, array{kind: string, url: string, for: array<string, mixed>}>  $jobs
      * @return array<array-key, Response|Throwable>
      */
     private function send(array $jobs, int $concurrency): array
     {
-        $pins = [];
-        foreach ($jobs as $id => $job) {
-            $pin = $this->pin($job['url']);
-            if ($pin !== null) {
-                $pins[$id] = $pin;
-            }
-        }
-        if ($pins === []) {
+        $allowed = array_filter($jobs, fn (array $job) => self::allowedUrl($job['url']));
+        if ($allowed === []) {
             return [];
         }
 
-        return Http::pool(function (Pool $pool) use ($jobs, $pins) {
-            foreach ($pins as $id => $pin) {
-                $curl = [CURLOPT_MAXFILESIZE_LARGE => self::MAX_BYTES];
-                if ($pin !== []) {
-                    $curl[CURLOPT_RESOLVE] = $pin;
-                }
+        return Http::pool(function (Pool $pool) use ($allowed) {
+            foreach ($allowed as $id => $job) {
                 $pool->as((string) $id)
                     ->withUserAgent(self::USER_AGENT)
-                    ->accept(self::ACCEPT[$jobs[$id]['kind']])
+                    ->accept(self::ACCEPT[$job['kind']])
+                    ->withHeaders(['Accept-Encoding' => 'identity'])
                     ->connectTimeout(self::CONNECT_TIMEOUT)
                     ->timeout(self::TIMEOUT)
                     ->withoutRedirecting()
-                    ->withOptions([
-                        'curl' => $curl,
-                        // 標頭到了就先看：太大、或明顯不是要的格式（PDF、圖片）就不下載內文
-                        'on_headers' => function (ResponseInterface $response) {
-                            if ((int) $response->getHeaderLine('Content-Length') > self::MAX_BYTES) {
-                                throw new RuntimeException('回應太大。');
-                            }
-                            if ($response->getStatusCode() === 200 && ! self::isTextual($response->getHeaderLine('Content-Type'))) {
-                                throw new RuntimeException('回應不是文字。');
-                            }
-                        },
-                    ])
-                    ->get($jobs[$id]['url']);
+                    ->withOptions(self::requestOptions($job['url']))
+                    ->get($job['url']);
             }
         }, $concurrency);
     }
 
-    private static function isTextual(string $contentType): bool
+    /**
+     * Guzzle 的選項：不自己解壓縮、cURL 的大小上限與連線後的位址檢查、標頭到了就先看。
+     *
+     * @return array<string, mixed>
+     */
+    public static function requestOptions(string $url): array
     {
-        $type = strtolower(trim(explode(';', $contentType)[0]));
+        $proxyAddresses = self::proxyAddresses((string) parse_url($url, PHP_URL_SCHEME));
 
-        return $type === '' || str_starts_with($type, 'text/') || str_ends_with($type, '+xml') || str_ends_with($type, '+json')
-            || in_array($type, ['application/xml', 'application/json'], true);
+        return [
+            'decode_content' => false,
+            'curl' => [
+                CURLOPT_MAXFILESIZE_LARGE => self::MAX_BYTES,
+                // 連上之後、送出請求之前：實際連到的位址要是公開位址（經過 proxy 時是 proxy 本身）
+                constant('CURLOPT_PREREQFUNCTION') => fn ($handle, string $primaryIp) => self::isPublic($primaryIp) || in_array($primaryIp, $proxyAddresses, true)
+                    ? constant('CURL_PREREQFUNC_OK')
+                    : constant('CURL_PREREQFUNC_ABORT'),
+            ],
+            // 標頭到了就先看：太大、有壓縮、或明顯不是要的格式（PDF、圖片）就不下載內文
+            'on_headers' => function (ResponseInterface $response) {
+                if ($response->getStatusCode() === 200 && ! self::isAcceptable($response)) {
+                    throw new RuntimeException('回應不是要的格式或太大。');
+                }
+            },
+        ];
     }
 
-    /**
-     * 檢查網址能不能連，回傳連線時要固定的位址（`CURLOPT_RESOLVE` 的格式；主機本身就是 IP 時是空的），
-     * 不能連是 null。規則見類別說明。
-     *
-     * @return list<string>|null
-     */
-    private function pin(string $url): ?array
+    /** 200 的回應能不能拿來找標題：文字格式、沒有壓縮、`Content-Length` 沒超過上限。 */
+    private static function isAcceptable(ResponseInterface $response): bool
+    {
+        $type = strtolower(trim(explode(';', $response->getHeaderLine('Content-Type'))[0]));
+        $textual = $type === '' || str_starts_with($type, 'text/') || str_ends_with($type, '+xml') || str_ends_with($type, '+json')
+            || in_array($type, ['application/xml', 'application/json'], true);
+        $encoding = strtolower(trim($response->getHeaderLine('Content-Encoding')));
+
+        return $textual && in_array($encoding, ['', 'identity'], true) && (int) $response->getHeaderLine('Content-Length') <= self::MAX_BYTES;
+    }
+
+    /** 送出之前能檢查的部分（不查 DNS），規則見類別說明。 */
+    private static function allowedUrl(string $url): bool
     {
         $parts = parse_url($url);
         if ($parts === false || ! isset($parts['scheme'], $parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
-            return null;
+            return false;
         }
         $scheme = strtolower($parts['scheme']);
         $defaultPort = ['http' => 80, 'https' => 443][$scheme] ?? null;
         if ($defaultPort === null || (isset($parts['port']) && $parts['port'] !== $defaultPort)) {
-            return null;
+            return false;
         }
 
-        $host = strtolower(rtrim(trim($parts['host'], '[]'), '.'));
+        $host = strtolower(trim($parts['host'], '[]'));
         if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
-            return self::isPublic($host) ? [] : null;
-        }
-        if (! str_contains($host, '.') || preg_match('/(^|\.)(localhost|internal|local)$/', $host) === 1) {
-            return null;
+            return self::isPublic($host);
         }
 
-        $addresses = ($this->resolveHost ?? self::lookup(...))($host);
-        if ($addresses === [] || array_filter($addresses, fn (string $ip) => ! self::isPublic($ip)) !== []) {
-            return null;
-        }
-
-        $list = implode(',', array_map(fn (string $ip) => str_contains($ip, ':') ? "[{$ip}]" : $ip, $addresses));
-
-        return ["{$host}:{$defaultPort}:{$list}"];
+        return str_contains($host, '.') && ! str_ends_with($host, '.') && preg_match('/(^|\.)(localhost|internal|local)$/', $host) !== 1;
     }
 
     /**
-     * 系統 DNS 的 A、AAAA 紀錄，加上系統解析器（含 `/etc/hosts`）的 IPv4：兩邊的聯集都要過檢查。
-     * 有些 PHP 建置（musl）沒有 `dns_get_record()`，那時只用系統解析器。
+     * 這個 scheme 的請求會經過的 proxy 的位址（Guzzle 讀的是同樣的環境變數），沒有 proxy 是空的。
      *
      * @return list<string>
      */
-    private static function lookup(string $host): array
+    private static function proxyAddresses(string $scheme): array
     {
-        $addresses = [];
-        $records = function_exists('dns_get_record') ? @dns_get_record($host, DNS_A | DNS_AAAA) : [];
-        foreach ($records ?: [] as $record) {
-            $addresses[] = $record['ip'] ?? $record['ipv6'] ?? null;
+        $proxy = getenv(strtoupper($scheme).'_PROXY') ?: getenv(strtolower($scheme).'_proxy') ?: '';
+        $host = $proxy === '' ? null : parse_url(str_contains($proxy, '://') ? $proxy : 'http://'.$proxy, PHP_URL_HOST);
+        if (! is_string($host) || $host === '') {
+            return [];
         }
-        foreach (@gethostbynamel($host) ?: [] as $ip) {
-            $addresses[] = $ip;
-        }
+        $host = trim($host, '[]');
 
-        return array_values(array_unique(array_filter($addresses, 'is_string')));
+        return filter_var($host, FILTER_VALIDATE_IP) !== false ? [$host] : (gethostbynamel($host) ?: []);
     }
 
-    /** 公開位址：不是私有、保留、迴環、鏈路本地、CGNAT 這些範圍，也不是把 IPv4 包在裡面的 NAT64 位址。 */
-    private static function isPublic(string $ip): bool
+    /**
+     * 公開位址：不是私有、保留、迴環、鏈路本地、CGNAT 這些範圍（`FILTER_FLAG_GLOBAL_RANGE`），
+     * 也不是 PHP 沒擋到的幾種 IPv6：把 IPv4 包在裡面的（NAT64、IPv4 相容、IPv4 轉譯）、已棄用的 site-local、multicast，
+     * 以及 6to4 relay 的 anycast 位址。
+     */
+    public static function isPublic(string $ip): bool
     {
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === false) {
             return false;
         }
-        $packed = inet_pton($ip);
+        $packed = (string) inet_pton($ip);
+        if (strlen($packed) === 4) {
+            // 192.88.99.0/24（RFC 7526 已棄用的 6to4 relay anycast）
+            return ! str_starts_with($packed, "\xc0\x58\x63");
+        }
 
-        // 64:ff9b::/96（RFC 6052）與 64:ff9b:1::/48（RFC 8215）
-        return ! (strlen($packed) === 16 && (str_starts_with($packed, "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00") || str_starts_with($packed, "\x00\x64\xff\x9b\x00\x01")));
+        return ! (
+            // 64:ff9b::/96（RFC 6052）與 64:ff9b:1::/48（RFC 8215）
+            str_starts_with($packed, "\x00\x64\xff\x9b\x00\x00\x00\x00\x00\x00\x00\x00")
+            || str_starts_with($packed, "\x00\x64\xff\x9b\x00\x01")
+            // ::/96（IPv4 相容位址，::7f00:1 就是 ::127.0.0.1）
+            || str_starts_with($packed, str_repeat("\x00", 12))
+            // ::ffff:0:0:0/96（IPv4 轉譯位址）
+            || str_starts_with($packed, str_repeat("\x00", 8)."\xff\xff\x00\x00")
+            // fec0::/10（已棄用的 site-local）
+            || ($packed[0] === "\xfe" && (ord($packed[1]) & 0xC0) === 0xC0)
+            // ff00::/8（multicast）
+            || $packed[0] === "\xff"
+        );
     }
 
     /**

@@ -23,14 +23,15 @@ use LogicException;
  *    同時對上好幾筆時用 id 最小的那筆。
  * 3. 都沒有就新建一筆：分類是 `document`（GitHub 程式庫首頁 `github.com/<owner>/<repo>` 是 `repository`），
  *    `url` 存原網址，`citation_key` 存去重鍵。標題是那一頁的官方標題，依序取：
- *    作者在來源節指定的（連結的 title，寫法見 `ArticleCitationExtractor`）、建立時抓到的（`CitationTitleFetcher`；
- *    同一篇文章要新建的網址一起抓）、來源節的說明、網址本身。說明是作者自由寫的連結文字，不是那一頁的標題，只當備案。
+ *    作者在來源節指定的（連結的 title，寫法見 `ArticleCitationExtractor`）、建立前抓到的（`prefetchTitles()`，
+ *    呼叫端在開 transaction 之前抓）、來源節的說明、網址本身。說明是作者自由寫的連結文字，不是那一頁的標題，只當備案。
  *    同時有另一個請求建了同一個鍵時會撞唯一索引：新建包在 savepoint 裡，撞到就回到 savepoint 重查，
  *    外層的 transaction 照常可用（PostgreSQL 一個語句失敗後，沒回到 savepoint 的話整個 transaction 都不能用）。
  * 既有文件的 `url` 一律不改，標題只在作者指定時改：引文流程建的文件（`citation_key` 有值）換成指定的標題
  * （好幾篇文章指定不同的標題時，最後同步的那篇算數）；共用的既有文件不改，回警告 `citation_title_not_applied`。
  * 既有文件不重抓標題（每次匯入都抓會拖慢匯入），要重抓用 `articles:sync-citations --refresh-titles`（`refreshTitles()`）。
- * 抓標題是在寫入的 transaction 裡等網路：時間上限見 `CitationTitleFetcher`，抓不到不影響匯入。
+ * 抓標題不在寫入的 transaction 裡：匯入、後台、回填指令都先 `prefetchTitles()` 再開 transaction 呼叫 `sync()`
+ * （回填指令的 `--dry-run` 例外：整批包在一個要回滾的 transaction 裡）。抓不到不影響匯入。
  * 去重鍵超過 255 字（`citation_key` 是 varchar(255)）的不建，記 log 並回警告。
  *
  * 邊（`entity_relations`，`entity_type = documentation`）只看（文章, 文件, 述詞）在不在，不分文章的版本：
@@ -80,10 +81,14 @@ final class ArticleCitationLinker
     ) {}
 
     /**
+     * 這裡不連網：新建文件的官方標題由呼叫端在開 transaction 之前用 `prefetchTitles()` 抓好傳進來，
+     * 不拿著資料庫的鎖等被引用的網站。沒傳（或那個網址不在裡面）就用說明或網址。
+     *
      * @param  int  $firstLine  內文第一行在原稿的行號，警告的行號用原稿的
+     * @param  array<string, string>  $titles  網址 => 那一頁的官方標題（`prefetchTitles()` 的結果）
      * @return list<array{code: string, message: string, line: int|null}> 警告；沒有問題就是空的
      */
-    public function sync(Documentation $article, int $firstLine = 1): array
+    public function sync(Documentation $article, int $firstLine = 1, array $titles = []): array
     {
         $this->unkeyed = null;
         $warnings = [];
@@ -100,18 +105,12 @@ final class ArticleCitationLinker
 
         $citations = $this->extractor->extract((string) $article->body);
 
-        // 先找出已經有文件的網址，其餘的要新建：新建的一次抓完官方標題（一起送，等待時間不會隨網址數疊加）
         $found = [];
-        $toFetch = [];
         foreach ($citations as $i => $citation) {
             if (mb_strlen($citation['key']) <= self::MAX_LENGTH) {
                 $found[$i] = $this->find($citation);
-                if ($found[$i] === null && $citation['title'] === null) {
-                    $toFetch[] = $citation['url'];
-                }
             }
         }
-        $fetched = $toFetch === [] ? [] : $this->titles->fetch($toFetch);
 
         $wanted = [];
         $created = 0;
@@ -132,7 +131,7 @@ final class ArticleCitationLinker
             }
 
             if ($found[$i] === null) {
-                [$document, $isNew] = $this->create($citation, $citation['title'] ?? $fetched[$citation['url']] ?? $citation['label'] ?? $citation['url']);
+                [$document, $isNew] = $this->create($citation, $citation['title'] ?? $titles[$citation['url']] ?? $citation['label'] ?? $citation['url']);
                 $created += $isNew ? 1 : 0;
             } else {
                 [$document, $isNew] = [$found[$i], false];
@@ -192,6 +191,30 @@ final class ArticleCitationLinker
         }
 
         return $warnings;
+    }
+
+    /**
+     * 先抓好這幾篇文章的來源節裡、站上還沒有文件的網址的官方標題，給之後的 `sync()` 用。
+     * 在開 transaction 之前呼叫：會連到被引用的網站（時間上限見 `CitationTitleFetcher`）。
+     * 作者已經指定標題的、去重鍵太長的、已經有文件的都不抓。抓完到 `sync()` 之間別人建了同一個網址的文件也沒關係，
+     * `sync()` 會用那一筆，這裡抓到的就用不到。
+     *
+     * @param  iterable<string>  $bodies  文章內文
+     * @return array<string, string> 網址 => 標題，只有抓到的
+     */
+    public function prefetchTitles(iterable $bodies): array
+    {
+        $this->unkeyed = null;
+        $urls = [];
+        foreach ($bodies as $body) {
+            foreach ($this->extractor->extract($body) as $citation) {
+                if ($citation['title'] === null && mb_strlen($citation['key']) <= self::MAX_LENGTH && $this->find($citation) === null) {
+                    $urls[$citation['url']] = true;
+                }
+            }
+        }
+
+        return $urls === [] ? [] : $this->titles->fetch(array_keys($urls));
     }
 
     /**

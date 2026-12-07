@@ -175,9 +175,11 @@ final class ArticleSourceService
             }
             $articles[$i] = $article + ['path' => $file['path'], 'sha' => $file['sha']];
         }
+        // 被引用頁面的官方標題也在這裡先抓好：要新建的引文文件才抓，寫入時只拿來用
+        $citationTitles = $this->citationLinker->prefetchTitles(array_column($articles, 'body'));
 
         try {
-            $results = DB::transaction(fn () => $this->write($config, $commit['sha'], $files, $validFiles, $requested, $articles, $importedCommits));
+            $results = DB::transaction(fn () => $this->write($config, $commit['sha'], $files, $validFiles, $requested, $articles, $importedCommits, $citationTitles));
         } catch (UniqueConstraintViolationException) {
             // 同時有另一個請求匯入了同一個 slug
             throw ArticleSourceException::conflict(['items' => ['同一篇文章剛被匯入過。']]);
@@ -210,9 +212,10 @@ final class ArticleSourceService
      * @param  list<array<string, mixed>>  $requested
      * @param  array<int, array<string, mixed>>  $articles
      * @param  array<string, string>  $importedCommits  `importedCommitRelations()` 的結果
+     * @param  array<string, string>  $citationTitles  `ArticleCitationLinker::prefetchTitles()` 的結果
      * @return list<array<string, mixed>>
      */
-    private function write(array $config, string $commitSha, array $files, array $validFiles, array $requested, array $articles, array $importedCommits): array
+    private function write(array $config, string $commitSha, array $files, array $validFiles, array $requested, array $articles, array $importedCommits, array $citationTitles): array
     {
         // 鎖住這個 repo 的來源列再重新判斷狀態：清單是幾秒、幾分鐘前看的，這段時間站上可能被改過
         $rows = $this->sourceRows($config['repo'], lock: true);
@@ -339,7 +342,7 @@ final class ArticleSourceService
                 $warnings = [...$this->warnings($article), ...$this->aboutLinker->link($documentation, $article['about'])];
                 $this->unitSync->sync($documentation);
                 // 引文跟 about 不同：原稿拿掉一項來源，那條邊也會刪掉（見 ArticleCitationLinker）
-                $warnings = [...$warnings, ...$this->citationLinker->sync($documentation, $article['body_line'])];
+                $warnings = [...$warnings, ...$this->citationLinker->sync($documentation, $article['body_line'], $citationTitles)];
             }
 
             $results[] = [

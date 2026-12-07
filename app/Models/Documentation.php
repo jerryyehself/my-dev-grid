@@ -51,7 +51,7 @@ class Documentation extends Model
         static::updated(function (Documentation $documentation) {
             $linker = new ArticleCitationLinker;
             // updated 事件時 getOriginal() 還是改之前的值（存檔完才同步）
-            if ($documentation->wasChanged('type') && self::isPostScope($documentation->getOriginal('type')) && ! $documentation->isArticle()) {
+            if ($documentation->wasChanged('type') && self::isArticleType($documentation->getOriginal('type')) && ! $documentation->isArticle()) {
                 $linker->unlinkAll($documentation);
             }
             if ($documentation->wasChanged('status')) {
@@ -107,11 +107,11 @@ class Documentation extends Model
      */
     public function isArticle(): bool
     {
-        return self::isPostScope($this->type);
+        return self::isArticleType($this->type);
     }
 
     /** 這個分類 id 是不是文章的分類（最小 id 的 `post`）。 */
-    private static function isPostScope(mixed $type): bool
+    public static function isArticleType(mixed $type): bool
     {
         $post = Scope::where('name', 'post')->orderBy('id')->first();
 

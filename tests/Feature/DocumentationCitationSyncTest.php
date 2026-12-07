@@ -11,6 +11,7 @@ use Closure;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -299,6 +300,26 @@ class DocumentationCitationSyncTest extends TestCase
 
         $this->assertSame('抓到的官方標題', Documentation::findOrFail($this->citedDocuments($id)[0])->title);
         Http::assertSentCount(1);
+    }
+
+    #[TestDox('後台新增、改內文時，被引用頁面的標題在寫入的 transaction 外面先抓好')]
+    public function test_titles_are_fetched_outside_the_write_transaction(): void
+    {
+        $base = DB::transactionLevel();
+        $levels = [];
+        $this->fakeCitationTitlePages(function (Request $request) use (&$levels) {
+            $levels[] = DB::transactionLevel();
+
+            return Http::response('<title>官方 '.basename((string) parse_url($request->url(), PHP_URL_PATH)).'</title>', 200, ['Content-Type' => 'text/html']);
+        });
+
+        $id = $this->createArticle(['- A：https://example.com/a'], Documentation::STATUS_DRAFT);
+        $this->updateArticle($id, ['body' => self::body(['- A：https://example.com/a', '- B：https://example.com/b'])]);
+        // 只改標題：不抓
+        $this->updateArticle($id, ['title' => '只改標題']);
+
+        $this->assertSame([$base, $base], $levels);
+        $this->assertSame(['官方 a', '官方 b'], Documentation::whereIn('id', $this->citedDocuments($id))->orderBy('id')->pluck('title')->all());
     }
 
     #[TestDox('刪除文章時重算丟錯：刪除一起回滾，文章與被引用文件都不變')]

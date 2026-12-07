@@ -292,6 +292,24 @@ class SyncArticleCitationsCommandTest extends TestCase
         $this->assertCount(9, Http::recorded());
     }
 
+    #[TestDox('回填新建文件時，標題在每篇文章的 transaction 外面先抓好')]
+    public function test_backfill_fetches_titles_outside_the_transaction(): void
+    {
+        $this->article(['- A：https://example.com/a'], Documentation::STATUS_PUBLISHED);
+        $base = DB::transactionLevel();
+        $levels = [];
+        $this->fakeCitationTitlePages(function () use (&$levels) {
+            $levels[] = DB::transactionLevel();
+
+            return Http::response('<title>官方 A</title>', 200, ['Content-Type' => 'text/html']);
+        });
+
+        $this->artisan('articles:sync-citations')->assertSuccessful();
+
+        $this->assertSame([$base], $levels);
+        $this->assertSame('官方 A', Documentation::where('citation_key', 'example.com/a')->value('title'));
+    }
+
     private function assertThrowsWithMessage(callable $run, string $message): void
     {
         try {

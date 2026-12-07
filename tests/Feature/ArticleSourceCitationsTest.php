@@ -39,6 +39,11 @@ class ArticleSourceCitationsTest extends TestCase
     use FakesArticleSourceRepo;
     use RefreshDatabase;
 
+    /** @var list<int> 每個抓標題的請求送出時的 transaction 層數（`fakeCitedPages()`） */
+    private array $fetchLevels = [];
+
+    private int $baseLevel = 0;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -338,6 +343,7 @@ class ArticleSourceCitationsTest extends TestCase
     #[TestDox('新建的文件用那一頁的官方標題；連不上、非 200 的用說明，匯入照常成功')]
     public function test_new_documents_get_the_official_title(): void
     {
+        $this->baseLevel = DB::transactionLevel();
         $this->fakeCitedPages([
             'https://example.com/ok' => fn () => Http::response('<title>頁面 | 網站</title><meta property="og:title" content="頁面的官方標題">', 200, ['Content-Type' => 'text/html']),
             'https://example.com/down' => fn () => Http::failedConnection('cURL error 28: Operation timed out'),
@@ -356,6 +362,9 @@ class ArticleSourceCitationsTest extends TestCase
         ]);
 
         $response->assertJsonPath('data.0.warnings', []);
+        // 在寫入的 transaction 外面抓：層數跟測試本身（RefreshDatabase 包的那一層）一樣，沒有多一層
+        $this->assertNotEmpty($this->fetchLevels);
+        $this->assertSame([$this->baseLevel], array_values(array_unique($this->fetchLevels)));
         $this->assertSame(
             ['頁面的官方標題', '連不上的', '不見了的', 'https://example.com/no-label-and-down', 'Lost in the Middle', 'Analogy considered harmful'],
             $this->citedDocuments($response->json('data.0.documentation_id'))->pluck('title')->all(),
@@ -594,16 +603,18 @@ class ArticleSourceCitationsTest extends TestCase
     }
 
     /**
-     * 被引用的網頁：完整網址 => 回應（用 closure，每次請求各建一個）。抓標題的主機都解析成公開位址；
-     * 其他請求照常交給假的 GitHub。
+     * 被引用的網頁：完整網址 => 回應（用 closure，每次請求各建一個）。其他請求照常交給假的 GitHub。
+     * 每個抓標題的請求送出時的 transaction 層數記在 `$fetchLevels`：要在寫入的 transaction 外面抓。
      *
      * @param  array<string, Closure(): PromiseInterface>  $pages
      */
     private function fakeCitedPages(array $pages): void
     {
-        $this->app->instance(CitationTitleFetcher::class, new CitationTitleFetcher(fn (string $host) => [self::FAKE_PUBLIC_ADDRESS]));
+        $this->app->instance(CitationTitleFetcher::class, new CitationTitleFetcher);
         $this->overrideGitHub(function (Request $request) use ($pages) {
             if (isset($pages[$request->url()])) {
+                $this->fetchLevels[] = DB::transactionLevel();
+
                 return $pages[$request->url()]();
             }
 

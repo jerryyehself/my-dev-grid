@@ -63,7 +63,9 @@ class SyncArticleCitations extends Command
             $warnings = [];
             foreach (Documentation::where('type', $post)->orderBy('id')->lazyById(100) as $article) {
                 $articles++;
-                foreach (DB::transaction(fn () => $linker->sync($article)) as $warning) {
+                // 先抓好要新建的文件的標題，不拿著 transaction 等網路（--dry-run 整批本來就在一個 transaction 裡）
+                $titles = $linker->prefetchTitles([(string) $article->body]);
+                foreach (DB::transaction(fn () => $linker->sync($article, 1, $titles)) as $warning) {
                     $warnings[$warning['code']][] = $article->id;
                 }
             }

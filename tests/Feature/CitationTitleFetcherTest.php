@@ -143,24 +143,96 @@ class CitationTitleFetcherTest extends TestCase
             && $request->header('Accept') === ['application/vnd.citationstyles.csl+json']);
     }
 
-    #[TestDox('請求帶逾時、不自動轉址，連線固定在檢查過的位址')]
+    #[TestDox('請求帶逾時、不自動轉址、不解壓縮，連線後檢查位址')]
     public function test_request_options(): void
     {
         $options = [];
         $this->fakeCitationTitlePages(function (Request $request, array $sent) use (&$options) {
-            $options[$request->url()] = $sent;
+            $options[$request->url()] = [$sent, $request->header('Accept-Encoding')];
 
             return Http::response('<title>t</title>', 200, ['Content-Type' => 'text/html']);
-        }, ['example.com' => ['93.184.215.14', '2606:2800:21f:cb07:6820:80da:af6b:8b2c']]);
+        });
 
-        $this->fetcher()->fetch(['https://example.com/a', 'http://93.184.215.14/b']);
+        $this->fetcher()->fetch(['https://example.com/a']);
 
-        $sent = $options['https://example.com/a'];
+        [$sent, $acceptEncoding] = $options['https://example.com/a'];
         $this->assertSame([CitationTitleFetcher::CONNECT_TIMEOUT, CitationTitleFetcher::TIMEOUT, false], [$sent['connect_timeout'], $sent['timeout'], $sent['allow_redirects']]);
-        $this->assertSame(['example.com:443:93.184.215.14,[2606:2800:21f:cb07:6820:80da:af6b:8b2c]'], $sent['curl'][CURLOPT_RESOLVE]);
+        $this->assertFalse($sent['decode_content']);
+        $this->assertSame(['identity'], $acceptEncoding);
         $this->assertSame(CitationTitleFetcher::MAX_BYTES, $sent['curl'][CURLOPT_MAXFILESIZE_LARGE]);
-        // 主機本身就是 IP：不用固定
-        $this->assertArrayNotHasKey(CURLOPT_RESOLVE, $options['http://93.184.215.14/b']['curl']);
+        $this->assertIsCallable($sent['curl'][CURLOPT_PREREQFUNCTION]);
+    }
+
+    /**
+     * 連線後的位址檢查：實際連到的位址。
+     *
+     * @return array<string, array{string, bool}>
+     */
+    public static function connectedAddressProvider(): array
+    {
+        return [
+            '公開 IPv4' => ['93.184.215.14', true],
+            '公開 IPv6' => ['2606:2800:21f:cb07:6820:80da:af6b:8b2c', true],
+            '迴環' => ['127.0.0.1', false],
+            '雲端中繼資料位址' => ['169.254.169.254', false],
+            '私有' => ['10.0.0.5', false],
+            'CGNAT' => ['100.64.0.1', false],
+            '6to4 relay anycast' => ['192.88.99.1', false],
+            '迴環 IPv6' => ['::1', false],
+            'IPv4 對應' => ['::ffff:127.0.0.1', false],
+            'IPv4 相容' => ['::7f00:1', false],
+            'IPv4 轉譯' => ['::ffff:0:7f00:1', false],
+            'NAT64' => ['64:ff9b::7f00:1', false],
+            'NAT64 local-use' => ['64:ff9b:1::a00:1', false],
+            'site-local' => ['fec0::1', false],
+            'multicast' => ['ff02::1', false],
+            'ULA' => ['fd00::1', false],
+            '鏈路本地 IPv6' => ['fe80::1', false],
+            '不是位址' => ['', false],
+        ];
+    }
+
+    #[DataProvider('connectedAddressProvider')]
+    #[TestDox('連上之後：實際連到的位址不是公開位址就中止')]
+    public function test_connected_address_check(string $ip, bool $allowed): void
+    {
+        $this->withoutProxy(function () use ($ip, $allowed) {
+            $check = CitationTitleFetcher::requestOptions('https://example.com/')['curl'][CURLOPT_PREREQFUNCTION];
+
+            $this->assertSame($allowed ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT, $check(null, $ip, '', 443, 0));
+        });
+    }
+
+    #[TestDox('經過 proxy 時只放行 proxy 本身的位址')]
+    public function test_connected_address_check_through_a_proxy(): void
+    {
+        $this->withoutProxy(function () {
+            putenv('HTTPS_PROXY=http://10.9.9.9:3128');
+            $https = CitationTitleFetcher::requestOptions('https://example.com/')['curl'][CURLOPT_PREREQFUNCTION];
+            $http = CitationTitleFetcher::requestOptions('http://example.com/')['curl'][CURLOPT_PREREQFUNCTION];
+
+            $this->assertSame(CURL_PREREQFUNC_OK, $https(null, '10.9.9.9', '', 3128, 0));
+            $this->assertSame(CURL_PREREQFUNC_ABORT, $https(null, '10.0.0.1', '', 443, 0));
+            // http 沒有設 proxy：proxy 的位址也不放行
+            $this->assertSame(CURL_PREREQFUNC_ABORT, $http(null, '10.9.9.9', '', 80, 0));
+        });
+    }
+
+    /** 清掉 proxy 的環境變數執行，結束後還原（這個沙盒與 CI 的環境不同）。 */
+    private function withoutProxy(callable $run): void
+    {
+        $names = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
+        $saved = array_combine($names, array_map(fn (string $name) => getenv($name), $names));
+        foreach ($names as $name) {
+            putenv($name);
+        }
+        try {
+            $run();
+        } finally {
+            foreach ($saved as $name => $value) {
+                putenv($value === false ? $name : "{$name}={$value}");
+            }
+        }
     }
 
     /**
@@ -179,6 +251,15 @@ class CitationTitleFetcherTest extends TestCase
             'PDF' => [fn () => Http::response('%PDF-1.7 <title>x</title>', 200, ['Content-Type' => 'application/pdf'])],
             '太大' => [fn () => Http::response('<title>大</title>'.str_repeat(' ', CitationTitleFetcher::MAX_BYTES), 200, ['Content-Type' => 'text/html'])],
             '轉址沒有 Location' => [fn () => Http::response('', 301)],
+            '有壓縮' => [fn () => Http::response(gzencode('<title>壓縮的</title>'), 200, ['Content-Type' => 'text/html', 'Content-Encoding' => 'gzip'])],
+            // 標頭說有壓縮就不用：內文看起來是明文也一樣（大小上限只對沒壓縮的算得準）
+            '標頭說有壓縮' => [fn () => Http::response('<title>標頭說有壓縮</title>', 200, ['Content-Type' => 'text/html', 'Content-Encoding' => 'br'])],
+            'Content-Length 超過上限' => [fn () => Http::response('<title>x</title>', 200, ['Content-Type' => 'text/html', 'Content-Length' => (string) (CitationTitleFetcher::MAX_BYTES + 1)])],
+            'Location 沒有主機' => [fn () => Http::response('', 302, ['Location' => 'http://:80/'])],
+            'Location 只有兩條斜線' => [fn () => Http::response('', 302, ['Location' => '//'])],
+            'Location 主機有空白' => [fn () => Http::response('', 302, ['Location' => 'https://exa mple.com/'])],
+            'Location port 超出範圍' => [fn () => Http::response('', 302, ['Location' => 'http://a.com:99999/'])],
+            'Location IPv6 沒收尾' => [fn () => Http::response('', 302, ['Location' => 'http://[::1'])],
         ];
     }
 
@@ -227,45 +308,44 @@ class CitationTitleFetcherTest extends TestCase
     }
 
     /**
-     * 不能連的目的地，與跟它長得很像但可以連的對照組。
+     * 送出之前就擋掉的目的地（不查 DNS 就看得出來的）。名稱解析到內部位址的，由連上之後的檢查擋（`test_connected_address_check`）。
      *
-     * @return array<string, array{string, array<string, list<string>>}>
+     * @return array<string, array{string}>
      */
     public static function blockedProvider(): array
     {
         return [
-            '迴環 IPv4' => ['http://127.0.0.1/', []],
-            '迴環 IPv6' => ['http://[::1]/', []],
-            '雲端中繼資料位址' => ['http://169.254.169.254/latest/meta-data/', []],
-            '私有位址' => ['http://10.0.0.5/', []],
-            'CGNAT' => ['http://100.64.0.1/', []],
-            '0.0.0.0' => ['http://0.0.0.0/', []],
-            'IPv4 對應的 IPv6' => ['http://[::ffff:127.0.0.1]/', []],
-            'NAT64 包著迴環' => ['http://[64:ff9b::7f00:1]/', []],
-            'localhost' => ['http://localhost/', []],
-            '.localhost 結尾' => ['http://app.localhost/', []],
-            '.internal 結尾' => ['http://metadata.google.internal/computeMetadata/v1/', []],
-            '.local 結尾' => ['http://printer.local/', []],
-            '沒有點的主機名稱' => ['http://intranet/', []],
-            '解析到私有位址' => ['https://evil.example/', ['evil.example' => ['10.1.2.3']]],
-            '解析結果混了一個私有位址' => ['https://mixed.example/', ['mixed.example' => ['93.184.215.14', '192.168.0.1']]],
-            '解析不出來' => ['https://nowhere.example/', ['nowhere.example' => []]],
-            '非預設 port' => ['https://example.com:8443/', []],
-            'https 用 80 port' => ['https://example.com:80/', []],
-            '帶帳號密碼' => ['https://user:pass@example.com/', []],
-            '不是 http(s)' => ['ftp://example.com/file', []],
-            '網址解析不出來' => ['http:///nohost', []],
+            '迴環 IPv4' => ['http://127.0.0.1/'],
+            '迴環 IPv6' => ['http://[::1]/'],
+            '雲端中繼資料位址' => ['http://169.254.169.254/latest/meta-data/'],
+            '私有位址' => ['http://10.0.0.5/'],
+            'CGNAT' => ['http://100.64.0.1/'],
+            '0.0.0.0' => ['http://0.0.0.0/'],
+            'IPv4 對應的 IPv6' => ['http://[::ffff:127.0.0.1]/'],
+            'IPv4 相容的 IPv6' => ['http://[::7f00:1]/'],
+            'IPv4 轉譯的 IPv6' => ['http://[::ffff:0:7f00:1]/'],
+            'NAT64 包著迴環' => ['http://[64:ff9b::7f00:1]/'],
+            'site-local' => ['http://[fec0::1]/'],
+            'multicast' => ['http://[ff02::1]/'],
+            'localhost' => ['http://localhost/'],
+            '.localhost 結尾' => ['http://app.localhost/'],
+            '.internal 結尾' => ['http://metadata.google.internal/computeMetadata/v1/'],
+            '.local 結尾' => ['http://printer.local/'],
+            '沒有點的主機名稱' => ['http://intranet/'],
+            '結尾有點的完整網域' => ['https://example.com./'],
+            '非預設 port' => ['https://example.com:8443/'],
+            'https 用 80 port' => ['https://example.com:80/'],
+            '帶帳號密碼' => ['https://user:pass@example.com/'],
+            '不是 http(s)' => ['ftp://example.com/file'],
+            '網址解析不出來' => ['http:///nohost'],
         ];
     }
 
-    /**
-     * @param  array<string, list<string>>  $addresses
-     */
     #[DataProvider('blockedProvider')]
-    #[TestDox('不能連的目的地一個請求都不送')]
-    public function test_blocked_targets_are_never_requested(string $url, array $addresses): void
+    #[TestDox('送出前就擋掉的目的地一個請求都不送')]
+    public function test_blocked_targets_are_never_requested(string $url): void
     {
-        $this->fakeCitationTitlePages(['*' => Http::response('<title>不該抓到</title>', 200, ['Content-Type' => 'text/html'])], $addresses);
+        $this->fakeCitationTitlePages(['*' => Http::response('<title>不該抓到</title>', 200, ['Content-Type' => 'text/html'])]);
 
         $this->assertSame([], $this->fetcher()->fetch([$url]));
         Http::assertNothingSent();
@@ -282,7 +362,7 @@ class CitationTitleFetcherTest extends TestCase
             '寫明預設 port' => ['https://example.com:443/'],
             'http 的預設 port' => ['http://example.com:80/'],
             '公開的 IP' => ['http://93.184.215.14/'],
-            '結尾有點的完整網域' => ['https://example.com./'],
+            '公開的 IPv6' => ['http://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/'],
         ];
     }
 
