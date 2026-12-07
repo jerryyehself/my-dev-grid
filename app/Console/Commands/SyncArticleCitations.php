@@ -22,13 +22,17 @@ use Illuminate\Support\Facades\Log;
  * - 已刪除的文章不跑：它引用的文件不會因為它公開，不用為它建文件。之後還原，再跑一次這支指令（或在後台改一次內文）才會有邊。
  * - `--dry-run`：照樣跑完全部，算出筆數之後整批回滾，什麼都不留；這段期間記的 log 都帶 `dry_run`。
  *   PostgreSQL 的流水號（sequence）回滾不會退回，dry-run 會用掉一些 id，不影響資料。
- * - 印出的只有筆數與文章 id，不印網址與標題。
+ * - `--refresh-titles`：同步完再重抓被引用文件的官方標題（規則見 `ArticleCitationLinker::refreshTitles()`），
+ *   印出改了標題的文件 id 與改前改後的標題。會連到被引用的網站，時間上限見 `CitationTitleFetcher`；
+ *   跟 `--dry-run` 一起用時照樣連線抓，只是不寫入，可以先看會怎麼改。
+ * - 除了 `--refresh-titles` 的標題清單，印出的只有筆數與文章 id，不印網址；log 只記筆數。
  * - 找不到 `post` 分類，或引用述詞找不到、已棄用而沒有改用對象（每篇都沒有建邊）時，結束碼是失敗。
  */
 class SyncArticleCitations extends Command
 {
     protected $signature = 'articles:sync-citations
-        {--dry-run : 只印會有多少文件與邊，不寫入}';
+        {--dry-run : 只印會有多少文件與邊，不寫入}
+        {--refresh-titles : 同步完再重抓被引用文件的官方標題，印出改前改後}';
 
     protected $description = '替站上所有文章同步來源節的引用（建文件、補刪引用邊、重算發布狀態；可重跑）';
 
@@ -38,6 +42,7 @@ class SyncArticleCitations extends Command
     public function handle(ArticleCitationLinker $linker): int
     {
         $dryRun = (bool) $this->option('dry-run');
+        $refreshTitles = (bool) $this->option('refresh-titles');
 
         // 跟 Documentation::isArticle() 同一個條件：最小 id 的 post 分類
         $post = Scope::where('name', 'post')->orderBy('id')->value('id');
@@ -58,10 +63,15 @@ class SyncArticleCitations extends Command
             $warnings = [];
             foreach (Documentation::where('type', $post)->orderBy('id')->lazyById(100) as $article) {
                 $articles++;
-                foreach (DB::transaction(fn () => $linker->sync($article)) as $warning) {
+                // 先抓好要新建的文件的標題，不拿著 transaction 等網路（--dry-run 整批本來就在一個 transaction 裡）
+                $titles = $linker->prefetchTitles([(string) $article->body]);
+                foreach (DB::transaction(fn () => $linker->sync($article, 1, $titles)) as $warning) {
                     $warnings[$warning['code']][] = $article->id;
                 }
             }
+            $retitled = $refreshTitles
+                ? $linker->refreshTitles(Documentation::where('type', $post)->orderBy('id')->lazyById(100))
+                : [];
             $after = $this->snapshot();
         } finally {
             if ($dryRun) {
@@ -76,6 +86,11 @@ class SyncArticleCitations extends Command
             $this->row('引用邊', $before['edges'], $after['edges']),
         ]);
 
+        if ($refreshTitles) {
+            $this->table(['文件 id', '原本的標題', '新的標題'], array_map(fn (array $change) => [$change['id'], $change['before'], $change['after']], $retitled));
+            $this->info('改了 '.count($retitled).' 個文件的標題');
+        }
+
         foreach ($warnings as $code => $articleIds) {
             $ids = array_values(array_unique($articleIds));
             $this->warn("警告 {$code}：".count($articleIds).' 筆，文章 id '.implode(', ', $ids));
@@ -87,6 +102,7 @@ class SyncArticleCitations extends Command
             'documents' => count($after['documents']),
             'edges' => count($after['edges']),
             'published' => count($after['published']),
+            'retitled' => count($retitled),
         ]);
         $this->info("共 {$articles} 篇文章".($dryRun ? '（--dry-run，已回滾，沒有寫入）' : ''));
 

@@ -11,6 +11,7 @@ use App\Models\Technique;
 use App\Services\SaveReposDataService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\TestCase;
 
@@ -298,6 +299,72 @@ class SaveReposDataServiceTest extends TestCase
             'technique_id' => $php->id,
             'relation_id' => $specsRelationId,
         ]);
+    }
+
+    #[TestDox('新建的官方文件用網站自己的名稱當標題')]
+    public function test_new_official_docs_use_the_site_name(): void
+    {
+        $this->seed();
+        $this->fakeGitHub(); // topics: ['laravel'], languages: PHP/Blade
+
+        (new SaveReposDataService)->save_repos_data();
+
+        $this->assertSame([
+            'https://laravel.com/docs' => 'Laravel',
+            'https://www.php.net/docs.php' => 'PHP: Documentation',
+        ], Documentation::orderBy('url')->pluck('title', 'url')->all());
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function legacyOfficialTitleProvider(): array
+    {
+        return [
+            '舊規則的標題' => ['PHP 官方文件', 'PHP: Documentation'],
+            '技術名稱大小寫不同' => ['php 官方文件', 'PHP: Documentation'],
+            '前面的名稱對到別的網站' => ['vue 官方文件', 'vue 官方文件'],
+            '後面多了字' => ['PHP 官方文件 v2', 'PHP 官方文件 v2'],
+            '沒有空格' => ['PHP官方文件', 'PHP官方文件'],
+            '後台改過的標題' => ['PHP 手冊', 'PHP 手冊'],
+            '已經是新名稱' => ['PHP: Documentation', 'PHP: Documentation'],
+        ];
+    }
+
+    #[DataProvider('legacyOfficialTitleProvider')]
+    #[TestDox('既有官方文件：只有舊規則產生的標題改成網站名稱')]
+    public function test_existing_official_docs_are_renamed_only_from_the_legacy_title(string $before, string $after): void
+    {
+        $this->seed();
+        $php = Documentation::create(['type' => Scope::where('name', 'sourcesite')->value('id'), 'title' => $before, 'url' => 'https://www.php.net/docs.php', 'status' => 1]);
+        $this->fakeGitHub();
+
+        (new SaveReposDataService)->save_repos_data();
+
+        $this->assertSame($after, $php->fresh()->title);
+    }
+
+    #[TestDox('既有官方文件改名後，再同步一次不再寫入')]
+    public function test_official_doc_rename_is_idempotent(): void
+    {
+        $this->seed();
+        $laravel = Documentation::create(['type' => Scope::where('name', 'sourcesite')->value('id'), 'title' => 'laravel 官方文件', 'url' => 'https://laravel.com/docs', 'status' => 1]);
+        $repos = [[
+            'id' => 111, 'private' => false, 'html_url' => 'https://github.com/acme/demo', 'name' => 'demo', 'description' => null,
+            'languages_url' => 'https://api.github.com/repos/acme/demo/languages', 'topics' => ['laravel'], 'created_at' => '2026-06-15T00:00:00Z', 'archived' => false,
+        ]];
+        Http::fake([
+            'https://api.github.com/user/repos*' => Http::sequence()->push($repos)->push([])->push($repos)->push([]),
+            'https://api.github.com/repos/acme/demo/languages' => Http::response(['PHP' => 1]),
+        ]);
+
+        (new SaveReposDataService)->save_repos_data();
+        $renamed = $laravel->fresh();
+        $this->assertSame('Laravel', $renamed->title);
+
+        $this->travel(5)->minutes();
+        (new SaveReposDataService)->save_repos_data();
+        $this->assertEquals($renamed->updated_at, $laravel->fresh()->updated_at);
     }
 
     #[TestDox('未對應的技術不會憑空建立官方文件')]

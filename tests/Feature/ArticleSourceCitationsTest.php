@@ -8,12 +8,17 @@ use App\Models\EntityRelation;
 use App\Models\Relation;
 use App\Models\Scope;
 use App\Services\ArticleCitationLinker;
+use App\Services\CitationTitleFetcher;
+use Closure;
+use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
@@ -33,6 +38,11 @@ class ArticleSourceCitationsTest extends TestCase
     use CapturesSecurityEvents;
     use FakesArticleSourceRepo;
     use RefreshDatabase;
+
+    /** @var list<int> 每個抓標題的請求送出時的 transaction 層數（`fakeCitedPages()`） */
+    private array $fetchLevels = [];
+
+    private int $baseLevel = 0;
 
     protected function setUp(): void
     {
@@ -106,15 +116,21 @@ class ArticleSourceCitationsTest extends TestCase
     {
         $sources = ['- A：https://example.com/a', '- [B](https://example.com/b)'];
         $articleId = $this->importArticle('post-a', $sources);
-        $documents = Documentation::orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray();
+        // 只比被引用的文件：文章本身內文變了，updated_at 本來就會更新
+        $citedDocuments = fn () => Documentation::whereKeyNot($articleId)->orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray();
+        $documents = $citedDocuments();
+        $this->assertCount(2, $documents);
         $edges = EntityRelation::orderBy('id')->get()->toArray();
         $this->assertCount(2, $edges);
+
+        // 時間往後推，文件或邊被重寫過的話 updated_at 一定看得出來，不看測試剛好跑在同一秒內
+        $this->travel(2)->seconds();
 
         foreach (['第二版。', '第三版。'] as $lead) {
             $this->importArticle('post-a', $sources, $lead, 'update');
         }
 
-        $this->assertSame($documents, Documentation::orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray());
+        $this->assertSame($documents, $citedDocuments());
         $this->assertSame($edges, EntityRelation::orderBy('id')->get()->toArray());
 
         // 直接再跑一次同步也一樣：沒有新文件、沒有新邊、沒有刪邊
@@ -330,6 +346,82 @@ class ArticleSourceCitationsTest extends TestCase
         $this->assertSame(str_repeat('說', 255), $document->title);
     }
 
+    #[TestDox('新建的文件用那一頁的官方標題；連不上、非 200 的用說明，匯入照常成功')]
+    public function test_new_documents_get_the_official_title(): void
+    {
+        $this->baseLevel = DB::transactionLevel();
+        $this->fakeCitedPages([
+            'https://example.com/ok' => fn () => Http::response('<title>頁面 | 網站</title><meta property="og:title" content="頁面的官方標題">', 200, ['Content-Type' => 'text/html']),
+            'https://example.com/down' => fn () => Http::failedConnection('cURL error 28: Operation timed out'),
+            'https://example.com/missing' => fn () => Http::response('<title>404</title>', 404, ['Content-Type' => 'text/html']),
+            'https://export.arxiv.org/api/query?id_list=2307.03172&max_results=1' => fn () => Http::response('<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2307.03172v3</id><title>Lost in the Middle</title></entry></feed>', 200, ['Content-Type' => 'application/atom+xml']),
+            'https://doi.org/10.1145/800049.801816' => fn () => Http::response(['title' => 'Analogy considered harmful'], 200, ['Content-Type' => 'application/vnd.citationstyles.csl+json']),
+        ]);
+
+        $response = $this->importResponse('post-a', [
+            '- 自己寫的說明：https://example.com/ok',
+            '- 連不上的：https://example.com/down',
+            '- [不見了的](https://example.com/missing)',
+            '- https://example.com/no-label-and-down',
+            '- Liu等〈Lost in the Middle〉：https://arxiv.org/abs/2307.03172',
+            '- [Halasz & Moran (1982)](https://doi.org/10.1145/800049.801816)',
+        ]);
+
+        $response->assertJsonPath('data.0.warnings', []);
+        // 在寫入的 transaction 外面抓：層數跟測試本身（RefreshDatabase 包的那一層）一樣，沒有多一層
+        $this->assertNotEmpty($this->fetchLevels);
+        $this->assertSame([$this->baseLevel], array_values(array_unique($this->fetchLevels)));
+        $this->assertSame(
+            ['頁面的官方標題', '連不上的', '不見了的', 'https://example.com/no-label-and-down', 'Lost in the Middle', 'Analogy considered harmful'],
+            $this->citedDocuments($response->json('data.0.documentation_id'))->pluck('title')->all(),
+        );
+    }
+
+    #[TestDox('作者在來源節指定的標題優先，那一頁不去抓')]
+    public function test_author_title_wins_and_is_not_fetched(): void
+    {
+        $this->fakeCitedPages([
+            'https://example.com/a' => fn () => Http::response('<title>抓到的標題</title>', 200, ['Content-Type' => 'text/html']),
+            'https://example.com/b' => fn () => Http::response('<title>B 抓到的標題</title>', 200, ['Content-Type' => 'text/html']),
+        ]);
+
+        $articleId = $this->importArticle('post-a', ['- [說明](https://example.com/a "作者指定的標題")', '- [說明](https://example.com/b)']);
+
+        $this->assertSame(['作者指定的標題', 'B 抓到的標題'], $this->citedDocuments($articleId)->pluck('title')->all());
+        $this->assertSame([], $this->titleRequests('example.com/a'));
+        $this->assertCount(1, $this->titleRequests('example.com/b'));
+    }
+
+    #[TestDox('既有文件：重新匯入不重抓標題；作者後來指定標題就換上，共用的既有文件不換並回警告')]
+    public function test_existing_documents_and_author_titles(): void
+    {
+        $react = Documentation::create(['type' => Scope::where('name', 'sourcesite')->value('id'), 'title' => 'React', 'url' => 'https://react.dev/', 'status' => Documentation::STATUS_PUBLISHED]);
+        $this->fakeCitedPages([
+            'https://example.com/a' => fn () => Http::response('<title>抓到的 A</title>', 200, ['Content-Type' => 'text/html']),
+        ]);
+        $articleId = $this->importArticle('post-a', ['- A：https://example.com/a', '- React：https://react.dev/']);
+        $a = $this->citedDocuments($articleId)->first();
+        $this->assertSame('抓到的 A', $a->title);
+        $this->assertSame(['https://example.com/a'], $this->titleRequests());
+
+        // 原稿沒指定標題：既有文件不重抓、不改
+        $this->importArticle('post-a', ['- A 換了說明：https://example.com/a', '- React：https://react.dev/'], '第二版。', 'update');
+        $this->assertSame('抓到的 A', $a->fresh()->title);
+        $this->assertSame(['https://example.com/a'], $this->titleRequests());
+
+        // 作者指定標題：引文建的文件換上；共用的既有文件（官方文件站）不換，回警告
+        $response = $this->importResponse('post-a', ['- [A](https://example.com/a "作者指定的 A")', '- [React](https://react.dev/ "作者指定的 React")'], '第三版。', 'update');
+        $response->assertJsonCount(1, 'data.0.warnings')
+            ->assertJsonPath('data.0.warnings.0.code', 'citation_title_not_applied')
+            ->assertJsonPath('data.0.warnings.0.line', 12);
+        $this->assertSame('作者指定的 A', $a->fresh()->title);
+        $this->assertSame('React', $react->fresh()->title);
+
+        // 另一篇文章指定不同的標題：最後同步的那篇算數
+        $this->importArticle('post-b', ['- [A](https://example.com/a "另一篇指定的")']);
+        $this->assertSame('另一篇指定的', $a->fresh()->title);
+    }
+
     #[TestDox('找不到 references 述詞時整篇不動：不建、不刪，回警告')]
     public function test_missing_predicate_changes_nothing(): void
     {
@@ -514,6 +606,35 @@ class ArticleSourceCitationsTest extends TestCase
         $documents = Documentation::withTrashed()->with('scope')->whereIn('id', $ids)->get()->keyBy('id');
 
         return collect($ids)->map(fn (int $id) => $documents[$id])->values();
+    }
+
+    /**
+     * 被引用的網頁：完整網址 => 回應（用 closure，每次請求各建一個）。其他請求照常交給假的 GitHub。
+     * 每個抓標題的請求送出時的 transaction 層數記在 `$fetchLevels`：要在寫入的 transaction 外面抓。
+     *
+     * @param  array<string, Closure(): PromiseInterface>  $pages
+     */
+    private function fakeCitedPages(array $pages): void
+    {
+        $this->app->instance(CitationTitleFetcher::class, new CitationTitleFetcher);
+        $this->overrideGitHub(function (Request $request) use ($pages) {
+            if (isset($pages[$request->url()])) {
+                $this->fetchLevels[] = DB::transactionLevel();
+
+                return $pages[$request->url()]();
+            }
+
+            return str_contains($request->url(), 'api.github.com') ? null : Http::response('', 404);
+        });
+    }
+
+    /** @return list<string> 抓標題的請求（不是打 GitHub 的），網址含 `$contains` 的 */
+    private function titleRequests(string $contains = ''): array
+    {
+        return array_values(array_filter(
+            array_map(fn (array $pair) => $pair[0]->url(), Http::recorded()->all()),
+            fn (string $url) => ! str_contains($url, 'api.github.com') && str_contains($url, $contains),
+        ));
     }
 
     /** 以訪客身分做請求，做完換回原本登入的使用者。 */

@@ -22,10 +22,16 @@ use LogicException;
  *    共用這一筆，但不改它的任何欄位，也不補上 `citation_key`：它不是引文流程建的。
  *    同時對上好幾筆時用 id 最小的那筆。
  * 3. 都沒有就新建一筆：分類是 `document`（GitHub 程式庫首頁 `github.com/<owner>/<repo>` 是 `repository`），
- *    標題用來源節的說明（沒有說明就用網址），`url` 存原網址，`citation_key` 存去重鍵。
+ *    `url` 存原網址，`citation_key` 存去重鍵。標題是那一頁的官方標題，依序取：
+ *    作者在來源節指定的（連結的 title，寫法見 `ArticleCitationExtractor`）、建立前抓到的（`prefetchTitles()`，
+ *    呼叫端在開 transaction 之前抓）、來源節的說明、網址本身。說明是作者自由寫的連結文字，不是那一頁的標題，只當備案。
  *    同時有另一個請求建了同一個鍵時會撞唯一索引：新建包在 savepoint 裡，撞到就回到 savepoint 重查，
  *    外層的 transaction 照常可用（PostgreSQL 一個語句失敗後，沒回到 savepoint 的話整個 transaction 都不能用）。
- * 既有文件的標題與 `url` 一律不改：第一次建立時定下，之後在後台改。
+ * 既有文件的 `url` 一律不改，標題只在作者指定時改：引文流程建的文件（`citation_key` 有值）換成指定的標題
+ * （好幾篇文章指定不同的標題時，最後同步的那篇算數）；共用的既有文件不改，回警告 `citation_title_not_applied`。
+ * 既有文件不重抓標題（每次匯入都抓會拖慢匯入），要重抓用 `articles:sync-citations --refresh-titles`（`refreshTitles()`）。
+ * 抓標題不在寫入的 transaction 裡：匯入、後台、回填指令都先 `prefetchTitles()` 再開 transaction 呼叫 `sync()`
+ * （回填指令的 `--dry-run` 例外：整批包在一個要回滾的 transaction 裡）。抓不到不影響匯入。
  * 去重鍵超過 255 字（`citation_key` 是 varchar(255)）的不建，記 log 並回警告。
  *
  * 邊（`entity_relations`，`entity_type = documentation`）只看（文章, 文件, 述詞）在不在，不分文章的版本：
@@ -36,7 +42,8 @@ use LogicException;
  *
  * 發布狀態：引文流程建的文件（`citation_key` 有值）至少有一篇已發布、沒刪除的文章引用它才是已發布，否則是草稿，
  * 只被草稿文章引用的來源不會出現在公開的讀取端點上。這次邊有變動或仍在清單上的文件都重算一次；
- * 文章本身發布、取消發布、刪除、還原時，由 `Documentation` 的 model 事件呼叫 `refreshCitedBy()` 重算它引用的文件。
+ * 文章本身發布、取消發布、刪除、還原時，由 `Documentation` 的 model 事件呼叫 `refreshCitedBy()` 重算它引用的文件；
+ * 文章的分類從 `post` 改成別的時，同一個地方呼叫 `unlinkAll()` 刪掉它的引用邊再重算（不是文章就不算引用）。
  * 共用的既有文件（`citation_key` 是 NULL）不重算，維持原本的狀態。
  */
 final class ArticleCitationLinker
@@ -64,13 +71,24 @@ final class ArticleCitationLinker
     /** @var array<string, int> 分類名稱 => id */
     private array $scopeIds = [];
 
-    public function __construct(private readonly ArticleCitationExtractor $extractor = new ArticleCitationExtractor) {}
+    /**
+     * 兩個都給預設值：容器在沒有綁定時直接用預設值（不是 null），測試綁一個假的就會用假的。
+     * model 事件自己 `new` 一個，只重算狀態，不會呼叫抓標題。
+     */
+    public function __construct(
+        private readonly ArticleCitationExtractor $extractor = new ArticleCitationExtractor,
+        private readonly CitationTitleFetcher $titles = new CitationTitleFetcher,
+    ) {}
 
     /**
+     * 這裡不連網：新建文件的官方標題由呼叫端在開 transaction 之前用 `prefetchTitles()` 抓好傳進來，
+     * 不拿著資料庫的鎖等被引用的網站。沒傳（或那個網址不在裡面）就用說明或網址。
+     *
      * @param  int  $firstLine  內文第一行在原稿的行號，警告的行號用原稿的
+     * @param  array<string, string>  $titles  網址 => 那一頁的官方標題（`prefetchTitles()` 的結果）
      * @return list<array{code: string, message: string, line: int|null}> 警告；沒有問題就是空的
      */
-    public function sync(Documentation $article, int $firstLine = 1): array
+    public function sync(Documentation $article, int $firstLine = 1, array $titles = []): array
     {
         $this->unkeyed = null;
         $warnings = [];
@@ -85,12 +103,22 @@ final class ArticleCitationLinker
         }
         $relationIds = Relation::idsResolvingTo($relation->id);
 
+        $citations = $this->extractor->extract((string) $article->body);
+
+        $found = [];
+        foreach ($citations as $i => $citation) {
+            if (mb_strlen($citation['key']) <= self::MAX_LENGTH) {
+                $found[$i] = $this->find($citation);
+            }
+        }
+
         $wanted = [];
         $created = 0;
-        foreach ($this->extractor->extract((string) $article->body) as $citation) {
+        $retitled = 0;
+        foreach ($citations as $i => $citation) {
             $line = $firstLine + $citation['line'] - 1;
 
-            if (mb_strlen($citation['key']) > self::MAX_LENGTH) {
+            if (! array_key_exists($i, $found)) {
                 // 不記網址本身：只要找得到是哪篇文章的哪一行
                 Log::warning('文章引文：網址的去重鍵超過長度上限，沒有建立文件。', [
                     'documentation_id' => $article->id,
@@ -102,12 +130,26 @@ final class ArticleCitationLinker
                 continue;
             }
 
-            [$document, $isNew] = $this->resolve($citation);
-            $created += $isNew ? 1 : 0;
+            if ($found[$i] === null) {
+                [$document, $isNew] = $this->create($citation, $citation['title'] ?? $titles[$citation['url']] ?? $citation['label'] ?? $citation['url']);
+                $created += $isNew ? 1 : 0;
+            } else {
+                [$document, $isNew] = [$found[$i], false];
+            }
 
             if ($document->trashed()) {
                 $warnings[] = self::warning('citation_document_deleted', '來源節的網址對到的文件已在站上刪除，沒有建立連結。', $line);
-            } elseif ($document->id !== $article->id) {
+
+                continue;
+            }
+            if (! $isNew && $citation['title'] !== null) {
+                if ($document->citation_key === null) {
+                    $warnings[] = self::warning('citation_title_not_applied', '來源節指定的標題沒有套用：這個網址對到站上原有的文件（不是引文建立的），標題請在後台改。', $line);
+                } elseif ($this->retitle($document, $citation['title'])) {
+                    $retitled++;
+                }
+            }
+            if ($document->id !== $article->id) {
                 $wanted[$document->id] = true;
             }
         }
@@ -137,17 +179,42 @@ final class ArticleCitationLinker
 
         $this->refreshStatuses([...array_keys($wanted), ...$detach], $relationIds);
 
-        if ($attached > 0 || $detach !== [] || $created > 0) {
+        if ($attached > 0 || $detach !== [] || $created > 0 || $retitled > 0) {
             // entity_relations 沒有 model 事件的稽核紀錄，這裡記筆數，不記網址與標題
             Log::info('文章引文：已同步。', [
                 'documentation_id' => $article->id,
                 'created_documents' => $created,
+                'retitled_documents' => $retitled,
                 'attached' => $attached,
                 'detached' => count($detach),
             ]);
         }
 
         return $warnings;
+    }
+
+    /**
+     * 先抓好這幾篇文章的來源節裡、站上還沒有文件的網址的官方標題，給之後的 `sync()` 用。
+     * 在開 transaction 之前呼叫：會連到被引用的網站（時間上限見 `CitationTitleFetcher`）。
+     * 作者已經指定標題的、去重鍵太長的、已經有文件的都不抓。抓完到 `sync()` 之間別人建了同一個網址的文件也沒關係，
+     * `sync()` 會用那一筆，這裡抓到的就用不到。
+     *
+     * @param  iterable<string>  $bodies  文章內文
+     * @return array<string, string> 網址 => 標題，只有抓到的
+     */
+    public function prefetchTitles(iterable $bodies): array
+    {
+        $this->unkeyed = null;
+        $urls = [];
+        foreach ($bodies as $body) {
+            foreach ($this->extractor->extract($body) as $citation) {
+                if ($citation['title'] === null && mb_strlen($citation['key']) <= self::MAX_LENGTH && $this->find($citation) === null) {
+                    $urls[$citation['url']] = true;
+                }
+            }
+        }
+
+        return $urls === [] ? [] : $this->titles->fetch(array_keys($urls));
     }
 
     /**
@@ -183,8 +250,106 @@ final class ArticleCitationLinker
     }
 
     /**
+     * 文章的分類從 `post` 改成別的之後呼叫（`Documentation` 的 model 事件）：刪掉它用引用述詞連出去的邊，
+     * 重算那些文件的發布狀態。不是文章就沒有來源節（後台、匯入、回填指令都只替文章同步），
+     * 留著邊的話，它發布時引用的文件會跟著公開，回填指令也補不到它。分類改回 `post` 時由呼叫端再跑一次 `sync()`。
+     * 述詞找不到時不動，跟 `sync()` 一樣；已棄用照樣刪（邊還在，狀態要對）。
+     */
+    public function unlinkAll(Documentation $article): void
+    {
+        $relation = Relation::resolveByName(self::PREDICATE);
+        if ($relation === null) {
+            return;
+        }
+        $relationIds = Relation::idsResolvingTo($relation->id);
+
+        $edges = EntityRelation::where('entity_type', 'documentation')
+            ->where('subject_id', $article->id)
+            ->whereIn('relation_id', $relationIds);
+        $documentIds = (clone $edges)->pluck('object_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
+        if ($documentIds === []) {
+            return;
+        }
+        $edges->delete();
+
+        $this->refreshStatuses($documentIds, $relationIds);
+        Log::info('文章引文：文章改成其他分類，已刪除它的引用邊。', [
+            'documentation_id' => $article->id,
+            'detached' => count($documentIds),
+        ]);
+    }
+
+    /**
+     * 重抓既有被引用文件的官方標題（`articles:sync-citations --refresh-titles`）。只看這幾篇文章來源節裡的網址
+     * 對到的、引文流程建的文件（`citation_key` 有值、沒刪除），依序：
+     * 1. 有文章替這個網址指定標題（連結的 title）：用指定的，不抓。好幾篇指定的不同時，用最後傳進來的那篇。
+     * 2. 標題還是建立時的備案（某篇文章來源節的說明、或網址本身）：重抓，抓到而且不一樣才改。
+     *    引文功能一開始用說明當標題，這些文件都在這一類；匯入時抓不到標題的也是。
+     * 3. 其他（已經是抓到的標題，或站主在後台改過）：不動，不抓。
+     * 共用的既有文件（`citation_key` 是 NULL）不在範圍內。用 `save()` 改，後台稽核紀錄記得到。
+     *
+     * @param  iterable<Documentation>  $articles
+     * @return list<array{id: int, before: string, after: string}> 改了標題的文件
+     */
+    public function refreshTitles(iterable $articles): array
+    {
+        $byKey = [];
+        foreach ($articles as $article) {
+            foreach ($this->extractor->extract((string) $article->body) as $citation) {
+                // 好幾篇指定的不同時用最後一篇的，跟依序 sync() 的結果一樣
+                $byKey[$citation['key']]['override'] = $citation['title'] ?? $byKey[$citation['key']]['override'] ?? null;
+                $byKey[$citation['key']]['fallbacks'][] = mb_substr($citation['label'] ?? $citation['url'], 0, self::MAX_LENGTH);
+                $byKey[$citation['key']]['fallbacks'][] = mb_substr($citation['url'], 0, self::MAX_LENGTH);
+            }
+        }
+
+        $wanted = [];
+        $toFetch = [];
+        foreach (array_chunk(array_keys($byKey), 500) as $keys) {
+            foreach (Documentation::whereIn('citation_key', $keys)->orderBy('id')->get() as $document) {
+                $entry = $byKey[$document->citation_key];
+                if ($entry['override'] !== null) {
+                    $wanted[$document->id] = [$document, $entry['override']];
+                } elseif (in_array($document->title, [...$entry['fallbacks'], mb_substr((string) $document->url, 0, self::MAX_LENGTH)], true)) {
+                    $wanted[$document->id] = [$document, null];
+                    $toFetch[] = (string) $document->url;
+                }
+            }
+        }
+        $fetched = $toFetch === [] ? [] : $this->titles->fetch($toFetch);
+
+        $changes = [];
+        foreach ($wanted as [$document, $override]) {
+            $before = (string) $document->title;
+            $title = $override ?? $fetched[(string) $document->url] ?? null;
+            if ($title !== null && $this->retitle($document, $title)) {
+                $changes[] = ['id' => (int) $document->id, 'before' => $before, 'after' => (string) $document->title];
+            }
+        }
+
+        return $changes;
+    }
+
+    /**
+     * 換掉被引用文件的標題（截到長度上限），一樣就不寫。用 `save()`，後台稽核紀錄才記得到。
+     *
+     * @return bool 有沒有改
+     */
+    private function retitle(Documentation $document, string $title): bool
+    {
+        $title = mb_substr($title, 0, self::MAX_LENGTH);
+        if ($document->title === $title) {
+            return false;
+        }
+        $document->title = $title;
+        $document->save();
+
+        return true;
+    }
+
+    /**
      * 補一條引用邊。同一篇文章的另一次同步（例如後台存檔跟匯入同時進來）搶先建了同一條邊時會撞唯一索引：
-     * 包在 savepoint 裡，撞到只退回這一步再重查，外層的 transaction 照常可用（理由同 `resolve()` 新建文件那段）。
+     * 包在 savepoint 裡，撞到只退回這一步再重查，外層的 transaction 照常可用（理由同 `create()`）。
      *
      * @return bool 這次有沒有新建；重查到別人建的那條是 false
      */
@@ -212,31 +377,38 @@ final class ArticleCitationLinker
     }
 
     /**
-     * 引用的網址對到哪一筆文件，順序見類別說明。
+     * 引用的網址對到哪一筆既有的文件（類別說明的第 1、2 步），沒有是 null。
      *
-     * @param  array{url: string, key: string, label: string|null}  $citation
-     * @return array{0: Documentation, 1: bool} 文件、是不是這次新建的
+     * @param  array{url: string, key: string}  $citation
      */
-    private function resolve(array $citation): array
+    private function find(array $citation): ?Documentation
     {
         $keyed = Documentation::withTrashed()->where('citation_key', $citation['key'])->first();
         if ($keyed !== null) {
-            return [$keyed, false];
+            return $keyed;
         }
 
         $this->unkeyed ??= $this->unkeyedDocuments();
         if (isset($this->unkeyed[$citation['key']])) {
-            $shared = Documentation::find($this->unkeyed[$citation['key']]);
-            if ($shared !== null) {
-                return [$shared, false];
-            }
+            return Documentation::find($this->unkeyed[$citation['key']]);
         }
 
+        return null;
+    }
+
+    /**
+     * 新建被引用的文件（類別說明的第 3 步）。
+     *
+     * @param  array{url: string, key: string}  $citation
+     * @return array{0: Documentation, 1: bool} 文件、是不是這次新建的（撞到別人剛建的同一個鍵時是 false）
+     */
+    private function create(array $citation, string $title): array
+    {
         $document = new Documentation;
         // citation_key 不在 $fillable：只有這裡寫，用 forceFill
         $document->forceFill([
             'type' => $this->scopeId($this->isRepository($citation['key']) ? 'repository' : 'document'),
-            'title' => mb_substr($citation['label'] ?? $citation['url'], 0, self::MAX_LENGTH),
+            'title' => mb_substr($title, 0, self::MAX_LENGTH),
             'url' => $citation['url'],
             'status' => Documentation::STATUS_DRAFT,
             'citation_key' => $citation['key'],
