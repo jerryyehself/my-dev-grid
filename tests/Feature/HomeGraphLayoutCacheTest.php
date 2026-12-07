@@ -85,12 +85,105 @@ class HomeGraphLayoutCacheTest extends TestCase
         ];
     }
 
+    /** 引文流程建的文件：已發布、有 citation_key。`citation_key` 不在 `$fillable`，只能 forceFill（見 `ArticleCitationLinker`）。 */
+    private function citationDocument(string $title, string $key): Documentation
+    {
+        $document = Documentation::factory()->create(['title' => $title, 'status' => Documentation::STATUS_PUBLISHED]);
+        $document->forceFill(['citation_key' => $key])->save();
+
+        return $document;
+    }
+
     /**
      * @return array<string, array{0: float|null, 1: float|null}> 節點 id => [x, y]
      */
     private function coordinates(array $graph): array
     {
         return collect($graph['nodes'])->mapWithKeys(fn (array $node) => [$node['id'] => [$node['x'], $node['y']]])->all();
+    }
+
+    #[TestDox('文章引用的外部來源（引文流程建的文件）照常列在回應裡，但沒有座標，也不算進任何一圈')]
+    public function test_citation_documents_are_listed_but_not_laid_out()
+    {
+        $ids = $this->smallGraph();
+        $relation = Relation::query()->firstOrFail();
+        // 引文流程建的文件：已發布、有 citation_key。citation_key 不在 $fillable，只能 forceFill（見 ArticleCitationLinker）
+        $citation = $this->citationDocument('被文章引用的網頁', 'example.com/cited');
+        $citation->techniques()->attach(explode('-', $ids['technique'], 2)[1], ['relation_id' => $relation->id]);
+        $citationId = "documentation-{$citation->id}";
+        // 同樣已發布、但不是引文流程建的（站上的文章、官方文件站）：照常排
+        $official = Documentation::factory()->create(['status' => Documentation::STATUS_PUBLISHED]);
+        $officialId = "documentation-{$official->id}";
+
+        $graph = $this->getJson('/api/graph')->assertOk()->json();
+
+        $nodes = collect($graph['nodes'])->keyBy('id');
+        // 回應裡照常有這個節點與連到它的邊，也是 active
+        $this->assertTrue($nodes[$citationId]['active']);
+        $this->assertSame('被文章引用的網頁', $nodes[$citationId]['label']);
+        $this->assertTrue(collect($graph['edges'])->contains(fn (array $e) => in_array($citationId, [$e['source'], $e['target']], true)));
+        // 但沒有座標
+        $this->assertNull($nodes[$citationId]['x']);
+        $this->assertNull($nodes[$citationId]['y']);
+        $this->assertNotNull($nodes[$officialId]['x']);
+        $this->assertNotNull($nodes[$ids['published']]['x']);
+        // 文件圈只算沒有 citation_key 的兩篇；技術圈兩個（含沒有邊的那個）、實作圈一個
+        $coordinates = $this->coordinates($graph);
+        $onRing = fn (array $ring) => collect($coordinates)->filter(fn (array $xy, string $id) => $xy[0] !== null
+            && abs(hypot($xy[0] - $graph['layout']['center']['x'], $xy[1] - $graph['layout']['center']['y']) - $ring['r']) < 0.01);
+        $this->assertSame(
+            [1, 2, 2],
+            array_map(fn (array $ring) => $onRing($ring)->count(), $graph['layout']['rings']),
+        );
+        $this->assertSame(['implementation', 'technique', 'documentation'], array_column($graph['layout']['rings'], 'type'));
+        $this->assertSame(2, count(array_filter(array_keys($coordinates), fn (string $id) => str_starts_with($id, 'documentation-') && $coordinates[$id][0] !== null)));
+    }
+
+    #[TestDox('只有引文文件的圖，文件圈不出現；引文文件被刪掉或改成草稿不影響其他節點的座標')]
+    public function test_citation_documents_do_not_move_the_other_nodes()
+    {
+        $this->smallGraph();
+        $before = $this->coordinates($this->getJson('/api/graph')->assertOk()->json());
+        $runsBefore = $this->layoutRuns;
+
+        $citation = $this->citationDocument('引文', 'example.com/cited');
+        $after = $this->getJson('/api/graph')->assertOk()->json();
+
+        // 公開圖沒有變（引文文件不在裡面），不重算，其他節點一個都沒動
+        $this->assertSame($runsBefore, $this->layoutRuns);
+        $this->assertSame($before, array_diff_key($this->coordinates($after), ["documentation-{$citation->id}" => true]));
+
+        // 沒有任何非引文的公開文件時，文件圈不出現
+        Documentation::query()->whereNull('citation_key')->forceDelete();
+        $rings = $this->getJson('/api/graph')->assertOk()->json('layout.rings');
+        $this->assertSame(['implementation', 'technique'], array_column($rings, 'type'));
+    }
+
+    #[TestDox('排版本身出錯時 /api/graph 照常回 200：layout 與所有座標是 null，錯誤記進 log')]
+    public function test_a_failing_layout_does_not_fail_the_graph_response()
+    {
+        $this->smallGraph();
+        Exceptions::fake();
+        $cache = Mockery::mock(Repository::class);
+        $cache->shouldReceive('get')->andThrow(new RuntimeException('模擬：排版壞了'));
+        $this->app->instance(HomeGraphLayoutCache::class, new HomeGraphLayoutCache(new HomeGraphLayout, $cache));
+
+        $graph = $this->getJson('/api/graph')->assertOk()->json();
+
+        $this->assertNull($graph['layout']);
+        $this->assertNotEmpty($graph['nodes']);
+        $this->assertNotEmpty($graph['edges']);
+        foreach ($graph['nodes'] as $node) {
+            $this->assertArrayHasKey('x', $node);
+            $this->assertNull($node['x']);
+            $this->assertNull($node['y']);
+        }
+        Exceptions::assertReported(fn (RuntimeException $e) => $e->getMessage() === '模擬：排版壞了');
+
+        // 排版好了，下一次請求就有座標（沒有記住失敗）
+        $this->app->forgetInstance(HomeGraphLayoutCache::class);
+        $this->app->singleton(HomeGraphLayoutCache::class);
+        $this->assertNotNull($this->getJson('/api/graph')->assertOk()->json('layout'));
     }
 
     #[TestDox('沒登入與登入拿到的座標相同，未公開文件與不公開實作沒有座標')]

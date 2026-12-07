@@ -16,6 +16,8 @@ use Illuminate\Database\Eloquent\Model;
  * 首頁網路圖的座標：存在快取裡，公開圖變了才重算。
  *
  * 座標只依「公開圖」排：已公開的文件、技術、設為公開的實作（都不含已軟刪除的），以及兩端都在裡面的真實邊。
+ * 文章引用的外部來源（引文流程建的文件，`citation_key` 有值）不排：它們在 `GET /api/graph` 照常是節點，
+ * 但沒有座標，也不算進任何一圈；站上自己的文章、同步建的官方文件站與後台手建的文件（`citation_key` 是 NULL）照排。
  * 這份清單不看這次請求有沒有登入，所以登入與否拿到的座標一樣；不在公開圖裡的節點沒有座標。
  *
  * 快取存上一份排好的版面與它的指紋（公開節點 id、邊的兩端、排版版本與參數的雜湊）。每次讀都重算指紋，
@@ -119,8 +121,9 @@ final class HomeGraphLayoutCache
     /**
      * 公開圖：節點 id 與無向、去重複的邊，都排序過，輸入順序不影響指紋。
      *
-     * 節點的條件要跟沒登入時 `GET /api/graph` 的 `active` 節點一致：文件看 `Documentation::scopeVisibleToViewer()`
-     * 沒登入的那一支，實作看 `Implementation::scopeVisibleToViewer()` 沒登入的那一支，技術沒有不公開的狀態。
+     * 節點的條件是沒登入時 `GET /api/graph` 的 `active` 節點，再扣掉引文流程建的文件：文件看
+     * `Documentation::scopeVisibleToViewer()` 沒登入的那一支，實作看 `Implementation::scopeVisibleToViewer()`
+     * 沒登入的那一支，技術沒有不公開的狀態。
      * 這裡不呼叫那兩個 scope，因為它們依這次請求有沒有登入而變。
      *
      * @return array{nodes: list<string>, edges: list<array{0: string, 1: string}>}
@@ -128,7 +131,7 @@ final class HomeGraphLayoutCache
     private function publicGraph(): array
     {
         $nodes = [];
-        foreach (Documentation::query()->where('status', Documentation::STATUS_PUBLISHED)->pluck('id') as $id) {
+        foreach (Documentation::query()->where('status', Documentation::STATUS_PUBLISHED)->whereNull('citation_key')->pluck('id') as $id) {
             $nodes["documentation-{$id}"] = true;
         }
         foreach (Technique::query()->pluck('id') as $id) {

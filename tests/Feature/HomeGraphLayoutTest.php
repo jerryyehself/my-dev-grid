@@ -440,6 +440,59 @@ class HomeGraphLayoutTest extends TestCase
         );
     }
 
+    #[TestDox('相鄰互換的輪數不超過上限：真實規模（約 200 個節點、240 條邊）的圖也排得出來，每個節點都有座標')]
+    public function test_swap_passes_stay_within_the_cap_on_a_realistic_sized_graph()
+    {
+        // 文件 155、技術 35、實作 16，237 條邊：邊兩端隨機，是這個規模裡最難排的一類（互換很難收斂）
+        mt_srand(2);
+        $nodes = $this->nodes(['implementation' => 16, 'technique' => 35, 'documentation' => 155]);
+        $ids = array_column($nodes, 'id');
+        $edges = [];
+        for ($i = 0; $i < 237; $i++) {
+            $edges[] = $this->edge($ids[mt_rand(0, count($ids) - 1)], $ids[mt_rand(0, count($ids) - 1)]);
+        }
+
+        $layoutter = new HomeGraphLayout;
+        $layout = $layoutter->layout($nodes, $edges);
+
+        $this->assertGreaterThanOrEqual(1, $layoutter->swapPasses());
+        $this->assertLessThanOrEqual(HomeGraphLayout::MAX_SWAP_PASSES, $layoutter->swapPasses());
+        $this->assertCount(count($nodes), $layout['positions']);
+        // 上限只是讓時間有界，不是讓結果變差：排完的交叉數仍然不比起點多
+        $this->assertLessThanOrEqual(
+            $this->crossings($this->initialPositions($layout), $edges),
+            $this->crossings($layout['positions'], $edges),
+        );
+    }
+
+    #[TestDox('小圖的相鄰互換在上限之前就收斂，沒有邊的圖只跑一輪')]
+    public function test_swapping_converges_before_the_cap_on_small_graphs()
+    {
+        foreach ([17, 95, 381] as $seed) {
+            [$nodes, $edges] = $this->randomGraph($seed);
+            $layoutter = new HomeGraphLayout;
+            $layoutter->layout($nodes, $edges);
+            $this->assertLessThan(HomeGraphLayout::MAX_SWAP_PASSES, $layoutter->swapPasses(), "種子 {$seed}");
+        }
+
+        $layoutter = new HomeGraphLayout;
+        $layoutter->layout($this->nodes(['technique' => 5]), []);
+        $this->assertSame(1, $layoutter->swapPasses());
+
+        $layoutter->layout([], []);
+        $this->assertSame(0, $layoutter->swapPasses());
+    }
+
+    #[TestDox('快取指紋用到的參數包含版本、互換輪數上限與共線的容許誤差')]
+    public function test_the_fingerprint_parameters_cover_every_tunable()
+    {
+        $parameters = HomeGraphLayout::parameters();
+
+        foreach ([HomeGraphLayout::LAYOUT_VERSION, HomeGraphLayout::MAX_SWAP_PASSES, HomeGraphLayout::ROUNDS, 1e-7] as $value) {
+            $this->assertContains($value, $parameters);
+        }
+    }
+
     #[TestDox('沒有邊、只有一個節點的圈、兩個節點的圈都排得出來，邊不會讓排版出錯')]
     public function test_degenerate_graphs_are_laid_out()
     {

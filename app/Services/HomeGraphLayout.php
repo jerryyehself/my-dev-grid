@@ -11,12 +11,16 @@ namespace App\Services;
  * 節點上沒有欄位能分辨，這裡擋不掉。未公開的文件節點照常在回應裡（`active` 為 false），
  * 這裡濾掉它們與連到它們的邊。
  *
- * 三圈依節點種類分，由內到外是實作、技術、文件：技術夾在連到它的兩種節點中間，邊大多是短的徑向線。
- * 每一圈的節點在角度上等距，技術那一圈錯開半格，避免跟內外圈的節點排在同一條半徑上。
+ * 三圈依節點種類分，由內到外是實作、技術、文件：技術夾在連到它的兩種節點中間，所以多數邊連到相鄰的圈。
+ * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是技術圈）再多轉
+ * 它自己的半格；這只是把那一圈的格位錯開，不保證不同圈的節點不會落在同一條半徑上：
+ * 實作圈與文件圈從來沒有互相錯開，格數是奇數的圈會有一格在正下方，所以節點數剛好湊上時，
+ * 不同圈的節點仍可能同角度。邊穿過別的節點中心也不算交叉（見 `segmentsCross()`）。
  * 圈內的順序用圓周重心法排：每個節點的重心是「所有鄰居的方向向量相加後的方向」，
  * 依重心的角度排序，再把整圈轉到重心與格位角度差最小的位置，跑 `ROUNDS` 輪，保留邊交叉最少的一輪
  * （起點的排序也算一輪，所以結果不會比一開始的排序差）；最後對每一圈的相鄰格位做互換，換了能減少交叉就換，
- * 直到沒有互換能再減少。邊是節點中心到中心的直線，由前端畫，這裡只算交叉數。
+ * 直到沒有互換能再減少，或跑滿 `MAX_SWAP_PASSES` 輪。邊是節點中心到中心的直線，由前端畫，這裡只算交叉數。
+ * 互換時只重算連到被換的兩個節點的邊，所以每輪的成本跟「節點數 × 這些邊數 × 總邊數」成正比，不是總邊數的平方乘節點數。
  *
  * 排版只用真實的邊，不加推導邊；節點不帶標題，所以改標題不會讓整張圖動。節點與邊先排序、平手時用 id 決勝，
  * 所以同一張圖每次的結果一樣，跟輸入順序無關。
@@ -28,7 +32,7 @@ final class HomeGraphLayout
      * `HomeGraphLayoutCache` 把它放進指紋，舊的座標才會被換掉，不用等圖的資料變動。
      * 下面的尺寸常數也在指紋裡（見 `parameters()`），改它們不用另外加這個。
      */
-    public const LAYOUT_VERSION = 2;
+    public const LAYOUT_VERSION = 3;
 
     /** 由內到外的三圈，每一圈放一種節點。節點 id 的開頭（`technique-12` 的 `technique`）就是種類。 */
     public const RING_TYPES = ['implementation', 'technique', 'documentation'];
@@ -51,11 +55,21 @@ final class HomeGraphLayout
     /** 圓周重心法跑幾輪。 */
     public const ROUNDS = 20;
 
-    /** 錯開半格的那一圈，是由內數來第幾圈（從 0 算）。空的圈被略過後，是剩下的圈裡的第幾圈。 */
+    /** 多轉半格的那一圈，是由內數來第幾圈（從 0 算）。空的圈被略過後，是剩下的圈裡的第幾圈。 */
     public const OFFSET_RING_INDEX = 1;
+
+    /**
+     * 相鄰互換最多跑幾輪（每輪走過每一圈的每一對相鄰格位）。每次保留的互換都讓交叉數嚴格變少，所以不設上限
+     * 也會停，但輪數沒有好的上界；上限讓最壞情況的時間有界（php-fpm 超過 `max_execution_time` 是擋不住的致命錯誤）。
+     * 跑滿上限時留下的是當時的排法，仍然不比互換前差。
+     */
+    public const MAX_SWAP_PASSES = 10;
 
     /** 兩條線的方向判斷小於這個值就當作共線，不算交叉。 */
     private const EPSILON = 1e-7;
+
+    /** 最近一次 `layout()` 的相鄰互換跑了幾輪（含最後一輪沒有改善的）。給測試確認沒有碰到上限用。 */
+    private int $swapPasses = 0;
 
     /**
      * 影響座標的所有參數，給 `HomeGraphLayoutCache` 算指紋用：任何一個改了，快取的座標就要重算。
@@ -74,7 +88,15 @@ final class HomeGraphLayout
             self::PADDING,
             self::ROUNDS,
             self::OFFSET_RING_INDEX,
+            self::MAX_SWAP_PASSES,
+            self::EPSILON,
         ];
+    }
+
+    /** 最近一次 `layout()` 的相鄰互換跑了幾輪，最多 `MAX_SWAP_PASSES`。 */
+    public function swapPasses(): int
+    {
+        return $this->swapPasses;
     }
 
     /**
@@ -88,6 +110,7 @@ final class HomeGraphLayout
      */
     public function layout(iterable $nodes, iterable $edges): array
     {
+        $this->swapPasses = 0;
         $rings = $this->rings($nodes);
 
         if ($rings === []) {
@@ -311,8 +334,9 @@ final class HomeGraphLayout
     }
 
     /**
-     * 對每一圈的相鄰格位（含最後一格與第一格）互換，換了邊交叉變少才保留；整輪都沒有保留的互換才停。
-     * 每次保留都讓交叉數嚴格變少，交叉數是非負整數，所以一定會停。
+     * 對每一圈的相鄰格位（含最後一格與第一格）互換，換了邊交叉變少才保留；整輪都沒有保留的互換就停，
+     * 最多跑 `MAX_SWAP_PASSES` 輪。每次保留都讓交叉數嚴格變少，所以不管停在哪一輪都不比互換前差。
+     * 互換只動到兩個節點，所以只比較連到它們的邊的交叉數（`crossingsOf()`），其他邊對的位置沒變。
      *
      * @param  list<list<string>>  $order
      * @param  list<array{0: string, 1: string}>  $pairs
@@ -324,7 +348,15 @@ final class HomeGraphLayout
     {
         $xy = $this->coordinates($order, $radii, $slots);
 
+        $incident = [];
+        foreach ($pairs as $index => [$a, $b]) {
+            $incident[$a][] = $index;
+            $incident[$b][] = $index;
+        }
+
+        $this->swapPasses = 0;
         do {
+            $this->swapPasses++;
             $improved = false;
             foreach ($order as $k => $ids) {
                 $n = count($ids);
@@ -335,48 +367,61 @@ final class HomeGraphLayout
                 for ($i = 0; $i < ($n === 2 ? 1 : $n); $i++) {
                     $j = ($i + 1) % $n;
                     [$a, $b] = [$order[$k][$i], $order[$k][$j]];
-                    $touched = [$a => true, $b => true];
+                    $edges = array_unique([...($incident[$a] ?? []), ...($incident[$b] ?? [])]);
+                    if ($edges === []) {
+                        continue; // 兩個都沒有邊：換不換都不影響交叉
+                    }
 
-                    $before = $this->crossings($pairs, $xy, $touched);
-                    $swapped = $xy;
-                    $swapped[$a] = $this->point($radii[$k], $slots[$k][$j]);
-                    $swapped[$b] = $this->point($radii[$k], $slots[$k][$i]);
+                    $before = $this->crossingsOf($edges, $pairs, $xy);
+                    [$pointA, $pointB] = [$xy[$a], $xy[$b]];
+                    $xy[$a] = $pointB;
+                    $xy[$b] = $pointA;
 
-                    if ($this->crossings($pairs, $swapped, $touched) < $before) {
-                        $xy = $swapped;
+                    if ($this->crossingsOf($edges, $pairs, $xy) < $before) {
                         $order[$k][$i] = $b;
                         $order[$k][$j] = $a;
                         $improved = true;
+                    } else {
+                        $xy[$a] = $pointA;
+                        $xy[$b] = $pointB;
                     }
                 }
             }
-        } while ($improved);
+        } while ($improved && $this->swapPasses < self::MAX_SWAP_PASSES);
 
         return $order;
     }
 
     /**
      * 邊的交叉數：兩條邊的端點互不相同、而且兩條線段真的穿過彼此才算；共用一個端點的兩條邊交在節點上，不算。
-     * 給 `$touched`（節點 id 的集合）時，只數至少有一條邊連到這些節點的邊對，互換節點前後比較用，
-     * 因為其他邊對的位置沒變。
      *
      * @param  list<array{0: string, 1: string}>  $pairs
      * @param  array<string, array{0: float, 1: float}>  $xy
-     * @param  array<string, true>|null  $touched
      */
-    private function crossings(array $pairs, array $xy, ?array $touched = null): int
+    private function crossings(array $pairs, array $xy): int
     {
+        return $this->crossingsOf(array_keys($pairs), $pairs, $xy);
+    }
+
+    /**
+     * 至少有一條邊在 `$edges`（邊的索引）裡的邊對的交叉數，每一對只數一次。給全部的邊就是總交叉數；
+     * 互換兩個節點前後，只有連到它們的邊的交叉會變，比這兩個數就夠了。
+     *
+     * @param  array<int, int>  $edges  `$pairs` 的索引
+     * @param  list<array{0: string, 1: string}>  $pairs
+     * @param  array<string, array{0: float, 1: float}>  $xy
+     */
+    private function crossingsOf(array $edges, array $pairs, array $xy): int
+    {
+        $selected = array_fill_keys($edges, true);
         $count = count($pairs);
-        $touching = [];
-        foreach ($pairs as $i => [$a, $b]) {
-            $touching[$i] = $touched === null || isset($touched[$a]) || isset($touched[$b]);
-        }
 
         $total = 0;
-        for ($i = 0; $i < $count; $i++) {
+        foreach ($edges as $i) {
             [$a, $b] = $pairs[$i];
-            for ($j = $i + 1; $j < $count; $j++) {
-                if (! $touching[$i] && ! $touching[$j]) {
+            for ($j = 0; $j < $count; $j++) {
+                // 兩條邊都在 $edges 裡時，只在索引小的那一條數一次
+                if ($j === $i || (isset($selected[$j]) && $j < $i)) {
                     continue;
                 }
                 [$c, $d] = $pairs[$j];
@@ -403,13 +448,21 @@ final class HomeGraphLayout
      */
     private function segmentsCross(array $a, array $b, array $c, array $d): bool
     {
-        $side = static function (array $p, array $q, array $r): int {
-            $cross = ($q[0] - $p[0]) * ($r[1] - $p[1]) - ($q[1] - $p[1]) * ($r[0] - $p[0]);
+        // 這個函式在排版的最內圈，一次排版會被呼叫幾十萬次：算術寫在裡面、不符合就提早回，不另外建 closure
+        $abx = $b[0] - $a[0];
+        $aby = $b[1] - $a[1];
+        $c1 = $abx * ($c[1] - $a[1]) - $aby * ($c[0] - $a[0]);
+        $c2 = $abx * ($d[1] - $a[1]) - $aby * ($d[0] - $a[0]);
+        if (! (($c1 > self::EPSILON && $c2 < -self::EPSILON) || ($c1 < -self::EPSILON && $c2 > self::EPSILON))) {
+            return false;
+        }
 
-            return abs($cross) < self::EPSILON ? 0 : ($cross > 0 ? 1 : -1);
-        };
+        $cdx = $d[0] - $c[0];
+        $cdy = $d[1] - $c[1];
+        $c3 = $cdx * ($a[1] - $c[1]) - $cdy * ($a[0] - $c[0]);
+        $c4 = $cdx * ($b[1] - $c[1]) - $cdy * ($b[0] - $c[0]);
 
-        return $side($a, $b, $c) * $side($a, $b, $d) < 0 && $side($c, $d, $a) * $side($c, $d, $b) < 0;
+        return ($c3 > self::EPSILON && $c4 < -self::EPSILON) || ($c3 < -self::EPSILON && $c4 > self::EPSILON);
     }
 
     /**
