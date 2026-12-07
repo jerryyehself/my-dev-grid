@@ -11,10 +11,17 @@ namespace App\Services;
  * 節點上沒有欄位能分辨，這裡擋不掉。未公開的文件節點照常在回應裡（`active` 為 false），
  * 這裡濾掉它們與連到它們的邊。
  *
- * 三圈依節點種類分，由內到外是實作、技術、文件：技術夾在連到它的兩種節點中間，所以多數邊連到相鄰的圈。
- * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是技術圈）再多轉
+ * 三圈由內到外是 `hub`、`middle`、`outer`，節點放哪一圈看「直接關係有幾條」與「是什麼」，不是單看節點種類：
+ * - `hub`：直接關係至少 `HUB_MIN_DEGREE` 條的節點，不分種類。關係數是排版實際用到的邊（公開節點之間、
+ *   同一對節點只算一條、不含連到自己的）上，跟這個節點相連的另一端有幾個。
+ * - `outer`：其餘的文件，與分類（`subtype`）是 `OUTER_TECHNIQUE_SUBTYPES` 的技術（套件工具）。
+ * - `middle`：其餘的節點，也就是實作，與分類是語言、框架的技術。分類是 `assistant`、`environment`、
+ *   空值或不認得的技術也放這一圈：只有明列的分類才放外圈，沒有明列的一律當作中圈。
+ * 圈不代表節點種類，種類由前端用節點顏色分辨。
+ *
+ * 每一圈的節點在角度上等距，第 0 格在正上方。有節點的圈由內數來的第二圈（三圈都在時是 `middle`）再多轉
  * 它自己的半格；這只是把那一圈的格位錯開，不保證不同圈的節點不會落在同一條半徑上：
- * 實作圈與文件圈從來沒有互相錯開，格數是奇數的圈會有一格在正下方，所以節點數剛好湊上時，
+ * 第一圈與第三圈從來沒有互相錯開，格數是奇數的圈會有一格在正下方，所以節點數剛好湊上時，
  * 不同圈的節點仍可能同角度。邊穿過別的節點中心也不算交叉（見 `segmentsCross()`）。
  * 圈內的順序用圓周重心法排：每個節點的重心是「所有鄰居的方向向量相加後的方向」，
  * 依重心的角度排序，再把整圈轉到重心與格位角度差最小的位置，跑 `ROUNDS` 輪，保留邊交叉最少的一輪
@@ -28,14 +35,23 @@ namespace App\Services;
 final class HomeGraphLayout
 {
     /**
-     * 排版方式的版本。演算法、`RING_TYPES` 的順序或換算改了就加一：
+     * 排版方式的版本。演算法、分圈的規則或換算改了就加一：
      * `HomeGraphLayoutCache` 把它放進指紋，舊的座標才會被換掉，不用等圖的資料變動。
      * 下面的尺寸常數也在指紋裡（見 `parameters()`），改它們不用另外加這個。
      */
-    public const LAYOUT_VERSION = 3;
+    public const LAYOUT_VERSION = 4;
 
-    /** 由內到外的三圈，每一圈放一種節點。節點 id 的開頭（`technique-12` 的 `technique`）就是種類。 */
-    public const RING_TYPES = ['implementation', 'technique', 'documentation'];
+    /** 由內到外的三圈的名稱，也是 `layout()` 回傳的 `rings[].key`。分圈的規則見類別的說明。 */
+    public const RING_KEYS = ['hub', 'middle', 'outer'];
+
+    /** 會排版的節點種類。節點 id 的開頭（`technique-12` 的 `technique`）就是種類，不是這三種的不排。 */
+    public const NODE_TYPES = ['implementation', 'technique', 'documentation'];
+
+    /** 直接關係（相連的另一端有幾個節點）至少這麼多條的節點放在 `hub` 圈。 */
+    public const HUB_MIN_DEGREE = 9;
+
+    /** 分類是這些的技術放在 `outer` 圈（套件工具）；其他分類的技術放在 `middle`。 */
+    public const OUTER_TECHNIQUE_SUBTYPES = ['packagetool'];
 
     /** 三圈的起始半徑，單位 pt，由內到外。節點多到擠不下時會放大，見 `radii()`。 */
     public const BASE_RADII = [110.0, 300.0, 470.0];
@@ -80,7 +96,10 @@ final class HomeGraphLayout
     {
         return [
             self::LAYOUT_VERSION,
-            self::RING_TYPES,
+            self::RING_KEYS,
+            self::NODE_TYPES,
+            self::HUB_MIN_DEGREE,
+            self::OUTER_TECHNIQUE_SUBTYPES,
             self::BASE_RADII,
             self::NODE_DIAMETER,
             self::MIN_NODE_PITCH,
@@ -101,26 +120,27 @@ final class HomeGraphLayout
 
     /**
      * 排出每個公開節點的座標。單位 pt，原點在左上角、y 向下，`width`／`height` 是外框大小，
-     * `center` 是圓心，`rings` 是有節點的圈由內到外的種類與半徑（沒有節點的圈不列）。
+     * `center` 是圓心，`rings` 是有節點的圈由內到外的名稱（`hub`、`middle`、`outer`）與半徑（沒有節點的圈不列）。
      * 沒有任何公開節點時，外框是 0×0、`rings` 是空的。
      *
-     * @param  iterable<array<string, mixed>>  $nodes  `GET /api/graph` 的節點，用到 `id`、`active`
+     * @param  iterable<array<string, mixed>>  $nodes  `GET /api/graph` 的節點，用到 `id`、`active`、`subtype`
      * @param  iterable<array<string, mixed>>  $edges  `GET /api/graph` 的邊，用到 `source`、`target`
-     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     public function layout(iterable $nodes, iterable $edges): array
     {
         $this->swapPasses = 0;
-        $rings = $this->rings($nodes);
+        $public = $this->publicNodes($nodes);
 
-        if ($rings === []) {
+        if ($public === []) {
             return ['width' => 0.0, 'height' => 0.0, 'center' => ['x' => 0.0, 'y' => 0.0], 'rings' => [], 'positions' => []];
         }
 
-        $ids = array_merge(...array_column($rings, 'ids'));
-        $pairs = $this->publicEdges($ids, $edges);
-        $radii = $this->radii(array_map(fn (array $ring) => count($ring['ids']), $rings));
-        $slots = $this->slotAngles(array_map(fn (array $ring) => count($ring['ids']), $rings));
+        $pairs = $this->publicEdges(array_keys($public), $edges);
+        $rings = $this->rings($public, $pairs);
+        $counts = array_map(fn (array $ring) => count($ring['ids']), $rings);
+        $radii = $this->radii($counts);
+        $slots = $this->slotAngles($counts);
 
         $order = $this->optimise(array_column($rings, 'ids'), $pairs, $radii, $slots);
 
@@ -134,43 +154,81 @@ final class HomeGraphLayout
             'width' => round(2 * $half, 2),
             'height' => round(2 * $half, 2),
             'center' => ['x' => round($half, 2), 'y' => round($half, 2)],
-            'rings' => array_map(fn (array $ring, float $r) => ['type' => $ring['type'], 'r' => round($r, 2)], $rings, $radii),
+            'rings' => array_map(fn (array $ring, float $r) => ['key' => $ring['key'], 'r' => round($r, 2)], $rings, $radii),
             'positions' => $positions,
         ];
     }
 
     /**
-     * 有節點的圈，由內到外。節點只留已公開的（`active` 是 true），沒有這個欄位也當作不公開；
-     * id 的開頭不是三種種類之一的也不排。每圈的 id 先排序（數字照大小），輸入順序不影響結果。
+     * 要排的節點：id => 分類（`subtype`，不是字串就是 null）。只留已公開的（`active` 是 true），
+     * 沒有這個欄位也當作不公開；id 的開頭不是 `NODE_TYPES` 之一的也不排。
      *
      * @param  iterable<array<string, mixed>>  $nodes
-     * @return list<array{type: string, ids: list<string>}>
+     * @return array<string, string|null>
      */
-    private function rings(iterable $nodes): array
+    private function publicNodes(iterable $nodes): array
     {
-        $byType = array_fill_keys(self::RING_TYPES, []);
+        $public = [];
         foreach ($nodes as $node) {
             $id = $node['id'] ?? null;
             if (($node['active'] ?? false) !== true || ! is_string($id)) {
                 continue;
             }
             $type = strstr($id, '-', true);
-            if ($type !== false && isset($byType[$type])) {
-                $byType[$type][$id] = true;
+            if ($type !== false && in_array($type, self::NODE_TYPES, true)) {
+                $subtype = $node['subtype'] ?? null;
+                $public[$id] = is_string($subtype) ? $subtype : null;
             }
+        }
+
+        return $public;
+    }
+
+    /**
+     * 有節點的圈，由內到外（`RING_KEYS` 的順序，沒有節點的圈略過）。每圈的 id 先排序（數字照大小），
+     * 輸入順序不影響結果。
+     *
+     * @param  array<string, string|null>  $public  id => 分類
+     * @param  list<array{0: string, 1: string}>  $pairs  `publicEdges()` 的結果，同一對節點只有一條
+     * @return list<array{key: string, ids: list<string>}>
+     */
+    private function rings(array $public, array $pairs): array
+    {
+        $degree = [];
+        foreach ($pairs as [$a, $b]) {
+            $degree[$a] = ($degree[$a] ?? 0) + 1;
+            $degree[$b] = ($degree[$b] ?? 0) + 1;
+        }
+
+        $byKey = array_fill_keys(self::RING_KEYS, []);
+        foreach ($public as $id => $subtype) {
+            $byKey[$this->ringKey((string) $id, $subtype, $degree[$id] ?? 0)][] = (string) $id;
         }
 
         $rings = [];
-        foreach ($byType as $type => $set) {
-            if ($set === []) {
+        foreach ($byKey as $key => $ids) {
+            if ($ids === []) {
                 continue;
             }
-            $ids = array_map('strval', array_keys($set));
             sort($ids, SORT_NATURAL);
-            $rings[] = ['type' => $type, 'ids' => $ids];
+            $rings[] = ['key' => $key, 'ids' => $ids];
         }
 
         return $rings;
+    }
+
+    /** 節點放哪一圈：關係夠多的是 `hub`，其餘依種類與分類分 `middle`、`outer`，規則見類別的說明。 */
+    private function ringKey(string $id, ?string $subtype, int $degree): string
+    {
+        if ($degree >= self::HUB_MIN_DEGREE) {
+            return 'hub';
+        }
+
+        $type = strstr($id, '-', true);
+        $outer = $type === 'documentation'
+            || ($type === 'technique' && in_array($subtype, self::OUTER_TECHNIQUE_SUBTYPES, true));
+
+        return $outer ? 'outer' : 'middle';
     }
 
     /**

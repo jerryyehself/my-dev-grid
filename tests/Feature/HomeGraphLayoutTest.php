@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Relation;
+use App\Models\Scope;
 use App\Models\Technique;
 use App\Services\HomeGraphLayout;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -17,6 +18,8 @@ use Tests\TestCase;
  *
  * 座標都換算回「相對圓心的半徑與角度」再比對，所以測試不依賴外框大小；角度的算法
  * 跟排版一樣：0 在右邊、順時針增加（y 向下），第 0 格在正上方（-π/2）。
+ * 節點在哪一圈由直接關係的數量與節點是什麼決定（`hub` 要至少 9 條關係），
+ * 要湊出指定大小的三圈用 `ringGraph()`。
  */
 class HomeGraphLayoutTest extends TestCase
 {
@@ -28,10 +31,10 @@ class HomeGraphLayoutTest extends TestCase
     /** 座標四捨五入到小數 2 位、邊長最多約 1000 pt，方向判斷（外積）的誤差不會超過這個值。 */
     private const COLLINEAR = 20.0;
 
-    /** @return array{id: string, active: bool} */
-    private function node(string $id, bool $active = true): array
+    /** @return array{id: string, active: bool, subtype: string|null} */
+    private function node(string $id, bool $active = true, ?string $subtype = null): array
     {
-        return ['id' => $id, 'active' => $active];
+        return ['id' => $id, 'active' => $active, 'subtype' => $subtype];
     }
 
     /** @return array{source: string, target: string} */
@@ -41,38 +44,113 @@ class HomeGraphLayoutTest extends TestCase
     }
 
     /**
-     * 每種節點各 n 個：`implementation-1` … `implementation-n`，以此類推。
+     * 每種節點各 n 個：`implementation-1` … `implementation-n`，以此類推；技術沒有分類。
      *
      * @param  array<string, int>  $counts  種類 => 個數
-     * @return list<array{id: string, active: bool}>
+     * @return list<array{id: string, active: bool, subtype: string|null}>
      */
     private function nodes(array $counts): array
     {
         $nodes = [];
         foreach ($counts as $type => $count) {
-            for ($i = 1; $i <= $count; $i++) {
-                $nodes[] = $this->node("{$type}-{$i}");
+            foreach ($this->ids($type, $count) as $id) {
+                $nodes[] = $this->node($id);
             }
         }
 
         return $nodes;
     }
 
+    /** @return list<string> `{prefix}-1` … `{prefix}-{n}`，n 是 0 時沒有 */
+    private function ids(string $prefix, int $n): array
+    {
+        return array_map(fn (int $i) => "{$prefix}-{$i}", $n > 0 ? range(1, $n) : []);
+    }
+
     /**
-     * 某一種節點的座標，換算成相對圓心的半徑與角度（弧度，依角度由小到大排序）。
+     * 湊出 `hub`、`middle`、`outer` 各有指定個數的圖：`hub` 是實作、`middle` 是分類為 language 的技術、`outer` 是文件。
+     * hub 要有至少 9 條關係：10 個以上時彼此連成每個節點 10 條的環；少於 10 個時，每個 hub 連到 9 個 middle／outer 的節點
+     * （所以 middle 加 outer 至少 9 個、hub 至多 8 個，這樣 middle 與 outer 的節點關係數才不會到 9）。
+     *
+     * @return array{0: list<array{id: string, active: bool, subtype: string|null}>, 1: list<array{source: string, target: string}>}
+     */
+    private function ringGraph(int $hub, int $middle, int $outer): array
+    {
+        $hubs = $this->ids('implementation', $hub);
+        $middles = $this->ids('technique', $middle);
+        $outers = $this->ids('documentation', $outer);
+
+        $nodes = [
+            ...array_map(fn (string $id) => $this->node($id), $hubs),
+            ...array_map(fn (string $id) => $this->node($id, subtype: 'language'), $middles),
+            ...array_map(fn (string $id) => $this->node($id), $outers),
+        ];
+
+        $edges = [];
+        if ($hub >= 11) {
+            foreach ($hubs as $i => $id) {
+                foreach (range(1, 5) as $step) {
+                    $edges[] = $this->edge($id, $hubs[($i + $step) % $hub]);
+                }
+            }
+        } elseif ($hub > 0) {
+            $pool = [...$middles, ...$outers];
+            $this->assertGreaterThanOrEqual(9, count($pool), 'ringGraph: hub 需要 9 個 middle／outer 的節點可以連');
+            $this->assertLessThanOrEqual(8, $hub, 'ringGraph: 10 個以下的 hub 不連彼此，hub 太多會讓 middle／outer 的節點也有 9 條');
+            foreach ($hubs as $i => $id) {
+                foreach (range(0, 8) as $j) {
+                    $edges[] = $this->edge($id, $pool[($i * 9 + $j) % count($pool)]);
+                }
+            }
+        }
+
+        return [$nodes, $edges];
+    }
+
+    /**
+     * 每一圈有哪些節點：用座標離圓心的距離對回 `rings` 的半徑，每個節點都要剛好落在一圈上。
+     * 座標、圓心與半徑都各自四捨五入到小數 2 位，距離的誤差可以到 0.02，所以容許 0.05。
      *
      * @param  array<string, mixed>  $layout
+     * @return array<string, list<string>> 圈的名稱 => 排序過的節點 id
+     */
+    private function idsByRing(array $layout): array
+    {
+        $byKey = [];
+        foreach ($layout['positions'] as $id => [$x, $y]) {
+            $r = hypot($x - $layout['center']['x'], $y - $layout['center']['y']);
+            $matches = array_filter($layout['rings'], fn (array $ring) => abs($r - $ring['r']) < 0.05);
+            $this->assertCount(1, $matches, "{$id} 要剛好落在一圈上");
+            $byKey[array_values($matches)[0]['key']][] = $id;
+        }
+        foreach ($byKey as &$ids) {
+            sort($ids, SORT_NATURAL);
+        }
+
+        return $byKey;
+    }
+
+    /** @return list<string> 圈的名稱，由內到外 */
+    private function ringKeys(array $layout): array
+    {
+        return array_column($layout['rings'], 'key');
+    }
+
+    /**
+     * 一組節點的座標，換算成相對圓心的半徑與角度（弧度，依角度由小到大排序）。
+     *
+     * @param  array<string, mixed>  $layout
+     * @param  list<string>  $ids
      * @return list<array{id: string, r: float, angle: float}>
      */
-    private function polar(array $layout, string $type): array
+    private function polar(array $layout, array $ids): array
     {
         $points = [];
-        foreach ($layout['positions'] as $id => [$x, $y]) {
-            if (str_starts_with($id, "{$type}-")) {
-                $dx = $x - $layout['center']['x'];
-                $dy = $y - $layout['center']['y'];
-                $points[] = ['id' => $id, 'r' => hypot($dx, $dy), 'angle' => atan2($dy, $dx)];
-            }
+        foreach ($ids as $id) {
+            [$x, $y] = $layout['positions'][$id];
+            $dx = $x - $layout['center']['x'];
+            $dy = $y - $layout['center']['y'];
+            $points[] = ['id' => $id, 'r' => hypot($dx, $dy), 'angle' => atan2($dy, $dx)];
         }
         usort($points, fn (array $a, array $b) => $a['angle'] <=> $b['angle']);
 
@@ -134,11 +212,10 @@ class HomeGraphLayoutTest extends TestCase
      */
     private function initialPositions(array $layout): array
     {
+        $byRing = $this->idsByRing($layout);
         $positions = [];
         foreach ($layout['rings'] as $k => $ring) {
-            $ids = array_column($this->polar($layout, $ring['type']), 'id');
-            natsort($ids);
-            $ids = array_values($ids);
+            $ids = $byRing[$ring['key']];
             $n = count($ids);
             $step = 2 * M_PI / $n;
             $start = -M_PI / 2 + ($k === 1 ? $step / 2 : 0.0);
@@ -151,28 +228,197 @@ class HomeGraphLayoutTest extends TestCase
         return $positions;
     }
 
-    #[TestDox('三圈由內到外是實作、技術、文件，每個節點落在自己種類的那一圈上')]
-    public function test_each_node_type_sits_on_its_own_ring()
+    /**
+     * 每一種節點與分類各一個，另有三個 hub（各連到 9 個葉節點）：實作、分類是 packagetool 的技術、文件。
+     * 葉節點每個最多連到 3 個 hub，所以都不到 9 條關係。
+     *
+     * @return array{0: list<array{id: string, active: bool, subtype: string|null}>, 1: list<array{source: string, target: string}>, 2: array<string, string>} 節點、邊、每個節點該在的圈
+     */
+    private function ruleGraph(): array
     {
-        $layout = (new HomeGraphLayout)->layout(
-            $this->nodes(['documentation' => 3, 'technique' => 4, 'implementation' => 2]),
-            [$this->edge('implementation-1', 'technique-1'), $this->edge('technique-1', 'documentation-1')],
-        );
+        $hubs = [
+            $this->node('implementation-1'),
+            $this->node('technique-1', subtype: 'packagetool'),
+            $this->node('documentation-1'),
+        ];
+        $leaves = [
+            $this->node('implementation-2'),
+            $this->node('technique-3', subtype: 'language'),
+            $this->node('technique-4', subtype: 'framework'),
+            $this->node('technique-5', subtype: 'assistant'),
+            $this->node('technique-6', subtype: 'environment'),
+            $this->node('technique-7'),
+            $this->node('technique-8', subtype: 'some-new-category'),
+            $this->node('technique-9', subtype: 'PackageTool'),
+            $this->node('technique-10', subtype: 'packagetool'),
+            $this->node('documentation-2'),
+            $this->node('documentation-3'),
+            $this->node('documentation-4', subtype: 'post'),
+        ];
 
-        $this->assertSame(['implementation', 'technique', 'documentation'], array_column($layout['rings'], 'type'));
-        $this->assertSame([110.0, 300.0, 470.0], array_column($layout['rings'], 'r'));
-        $this->assertCount(9, $layout['positions']);
-        foreach ($layout['rings'] as $ring) {
-            foreach ($this->polar($layout, $ring['type']) as $point) {
-                $this->assertEqualsWithDelta($ring['r'], $point['r'], self::DELTA, $point['id']);
+        $edges = [];
+        foreach ($hubs as $h => $hub) {
+            for ($j = 0; $j < 9; $j++) {
+                $edges[] = $this->edge($hub['id'], $leaves[($h * 4 + $j) % count($leaves)]['id']);
             }
         }
+
+        return [[...$hubs, ...$leaves], $edges, [
+            'implementation-1' => 'hub',
+            'technique-1' => 'hub',
+            'documentation-1' => 'hub',
+            'implementation-2' => 'middle',
+            'technique-3' => 'middle',
+            'technique-4' => 'middle',
+            'technique-5' => 'middle',
+            'technique-6' => 'middle',
+            'technique-7' => 'middle',
+            'technique-8' => 'middle',
+            'technique-9' => 'middle',
+            'technique-10' => 'outer',
+            'documentation-2' => 'outer',
+            'documentation-3' => 'outer',
+            'documentation-4' => 'outer',
+        ]];
+    }
+
+    /** @param  list<array{source: string, target: string}>  $edges */
+    private function degree(array $edges, string $id): int
+    {
+        return count(array_filter($edges, fn (array $e) => $e['source'] === $id || $e['target'] === $id));
+    }
+
+    #[TestDox('三個 hub（實作、套件工具、文件）進中心圈，語言、框架、其他實作與技術進中圈，套件工具與文件進外圈')]
+    public function test_each_node_goes_to_the_ring_its_rule_names()
+    {
+        [$nodes, $edges, $expected] = $this->ruleGraph();
+        // 夾具本身：hub 剛好 9 條關係，其他節點都不到 9 條
+        foreach ($expected as $id => $key) {
+            $key === 'hub'
+                ? $this->assertSame(9, $this->degree($edges, $id), $id)
+                : $this->assertLessThan(9, $this->degree($edges, $id), $id);
+        }
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $this->assertSame(['hub', 'middle', 'outer'], $this->ringKeys($layout));
+        $this->assertSame([110.0, 300.0, 470.0], array_column($layout['rings'], 'r'));
+        $actual = [];
+        foreach ($this->idsByRing($layout) as $key => $ids) {
+            foreach ($ids as $id) {
+                $actual[$id] = $key;
+            }
+        }
+        $this->assertEquals($expected, $actual);
+    }
+
+    /** @return array<string, array{0: string, 1: string|null, 2: string}> 種類、分類、關係不到 9 條時所在的圈 */
+    public static function nodeClasses(): array
+    {
+        return [
+            '實作' => ['implementation', null, 'middle'],
+            '技術：language' => ['technique', 'language', 'middle'],
+            '技術：framework' => ['technique', 'framework', 'middle'],
+            '技術：packagetool' => ['technique', 'packagetool', 'outer'],
+            '技術：沒有分類' => ['technique', null, 'middle'],
+            '文件' => ['documentation', null, 'outer'],
+        ];
+    }
+
+    #[DataProvider('nodeClasses')]
+    #[TestDox('關係 8 條時留在自己的圈，9 條就進 hub，不分種類：$_dataName')]
+    public function test_nine_direct_relations_make_a_hub_and_eight_do_not(string $type, ?string $subtype, string $ringBelowThreshold)
+    {
+        $subject = "{$type}-100";
+        $leaves = $this->ids('technique', 9);
+        $nodes = [$this->node($subject, subtype: $subtype), ...array_map(fn (string $id) => $this->node($id, subtype: 'language'), $leaves)];
+        $edgesTo = fn (array $ids) => array_map(fn (string $id) => $this->edge($subject, $id), $ids);
+
+        $withEight = (new HomeGraphLayout)->layout($nodes, $edgesTo(array_slice($leaves, 0, 8)));
+        $withNine = (new HomeGraphLayout)->layout($nodes, $edgesTo($leaves));
+
+        $this->assertContains($subject, $this->idsByRing($withEight)[$ringBelowThreshold]);
+        $this->assertSame([$subject], $this->idsByRing($withNine)['hub']);
+        // 邊的方向不影響關係數
+        $reversed = array_map(fn (array $e) => $this->edge($e['target'], $e['source']), $edgesTo($leaves));
+        $this->assertSame([$subject], $this->idsByRing((new HomeGraphLayout)->layout($nodes, $reversed))['hub']);
+    }
+
+    /** @return array<string, array{0: mixed}> */
+    public static function notPackagetool(): array
+    {
+        return [
+            '大小寫不同' => ['PackageTool'],
+            '前面多空白' => [' packagetool'],
+            '字尾多一個字' => ['packagetools'],
+            '字首相同' => ['package'],
+            '空字串' => [''],
+            '沒有分類' => [null],
+            '數字' => [5],
+            '陣列' => [['packagetool']],
+        ];
+    }
+
+    #[DataProvider('notPackagetool')]
+    #[TestDox('技術的分類只有剛好是 packagetool 才進外圈，其他寫法一律當中圈：$_dataName')]
+    public function test_only_the_exact_packagetool_subtype_goes_to_the_outer_ring(mixed $subtype)
+    {
+        $nodes = [['id' => 'technique-1', 'active' => true, 'subtype' => $subtype]];
+
+        $this->assertSame(['middle'], $this->ringKeys((new HomeGraphLayout)->layout($nodes, [])));
+
+        $nodes[0]['subtype'] = 'packagetool';
+        $this->assertSame(['outer'], $this->ringKeys((new HomeGraphLayout)->layout($nodes, [])));
+    }
+
+    #[TestDox('關係數只算排版用到的邊：重複的、連到自己的、連到不排版或不存在的節點的都不算，9 個不同的公開鄰居才進 hub')]
+    public function test_only_laid_out_edges_count_towards_the_degree()
+    {
+        $subject = 'implementation-1';
+        $neighbours = $this->ids('technique', 8);
+        $nodes = [
+            $this->node($subject),
+            ...array_map(fn (string $id) => $this->node($id, subtype: 'language'), $neighbours),
+            $this->node('documentation-1', active: false),
+            ['id' => 'documentation-3'], // 沒有 active 欄位
+            $this->node('topic-1'), // 種類不認得
+        ];
+        $edges = [
+            ...array_map(fn (string $id) => $this->edge($subject, $id), $neighbours),
+            // 同一對節點的重複邊（含反向）：只算一條
+            $this->edge($subject, 'technique-1'),
+            $this->edge('technique-1', $subject),
+            // 連到自己
+            $this->edge($subject, $subject),
+            // 連到不排版的節點：未公開的文件，引文流程建的文件也是這樣（它們根本不在傳進來的節點裡，同 documentation-2）
+            $this->edge($subject, 'documentation-1'),
+            $this->edge('documentation-2', $subject),
+            $this->edge($subject, 'documentation-3'),
+            $this->edge($subject, 'topic-1'),
+            $this->edge($subject, 'technique-99'),
+            ['source' => $subject],
+            ['target' => $subject],
+        ];
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        // 8 個不同的公開鄰居，湊不到 9 條
+        $this->assertSame(['middle'], $this->ringKeys($layout));
+
+        // 多一個公開的鄰居（9 個），才進 hub
+        $nodes[] = $this->node('technique-9', subtype: 'language');
+        $edges[] = $this->edge($subject, 'technique-9');
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+        $this->assertSame(['hub', 'middle'], $this->ringKeys($layout));
+        $this->assertSame([$subject], $this->idsByRing($layout)['hub']);
     }
 
     #[TestDox('外框是正方形、剛好包住最外圈加邊距，圓心在正中央，座標都在外框裡')]
     public function test_the_bounding_box_wraps_the_outer_ring_around_the_centre()
     {
-        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 3, 'technique' => 3, 'documentation' => 3]), []);
+        [$nodes, $edges] = $this->ringGraph(3, 3, 6);
+
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
 
         $half = 470 + HomeGraphLayout::PADDING;
         $this->assertSame(2 * $half, $layout['width']);
@@ -186,28 +432,33 @@ class HomeGraphLayoutTest extends TestCase
         }
     }
 
-    /** @return array<string, array{0: array<string, int>}> */
+    /** @return array<string, array{0: int, 1: int, 2: int}> hub、middle、outer 的節點數 */
     public static function ringSizes(): array
     {
         return [
-            '各一個' => [['implementation' => 1, 'technique' => 1, 'documentation' => 1]],
-            '兩個' => [['implementation' => 2, 'technique' => 2, 'documentation' => 2]],
-            '三個（奇數）' => [['implementation' => 3, 'technique' => 3, 'documentation' => 3]],
-            '約是正式資料的量' => [['implementation' => 15, 'technique' => 35, 'documentation' => 10]],
-            '技術特別多' => [['implementation' => 4, 'technique' => 80, 'documentation' => 4]],
+            '中心圈只有一個' => [1, 5, 4],
+            '兩個' => [2, 4, 5],
+            '三個（奇數）' => [3, 3, 6],
+            '設計稿的比例（6、24、25）' => [6, 24, 25],
+            '中圈特別多' => [4, 80, 4],
         ];
     }
 
-    /** @param  array<string, int>  $counts */
     #[DataProvider('ringSizes')]
-    #[TestDox('每一圈的節點角度等距，技術那一圈比實作與文件多轉半格：$_dataName')]
-    public function test_nodes_are_equally_spaced_and_the_technique_ring_is_offset_half_a_step(array $counts)
+    #[TestDox('每一圈的節點角度等距，中圈比中心圈與外圈多轉半格：$_dataName')]
+    public function test_nodes_are_equally_spaced_and_the_second_ring_is_offset_half_a_step(int $hub, int $middle, int $outer)
     {
-        $layout = (new HomeGraphLayout)->layout($this->nodes($counts), []);
+        [$nodes, $edges] = $this->ringGraph($hub, $middle, $outer);
 
-        foreach ($counts as $type => $n) {
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $byRing = $this->idsByRing($layout);
+        $this->assertSame(['hub', 'middle', 'outer'], $this->ringKeys($layout));
+        $this->assertSame(['hub' => $hub, 'middle' => $middle, 'outer' => $outer], array_map('count', $byRing));
+        foreach ($byRing as $key => $ids) {
+            $n = count($ids);
             $step = 2 * M_PI / $n;
-            $start = -M_PI / 2 + ($type === 'technique' ? $step / 2 : 0.0);
+            $start = -M_PI / 2 + ($key === 'middle' ? $step / 2 : 0.0);
             // 期待的格位角度，兩邊都換到 [-π, π) 比對
             $expected = [];
             for ($i = 0; $i < $n; $i++) {
@@ -215,38 +466,41 @@ class HomeGraphLayoutTest extends TestCase
             }
             sort($expected);
 
-            $actual = array_column($this->polar($layout, $type), 'angle');
-            $this->assertCount($n, $actual, $type);
+            $actual = array_column($this->polar($layout, $ids), 'angle');
             foreach ($expected as $i => $angle) {
-                $this->assertEqualsWithDelta($angle, $actual[$i], self::DELTA, "{$type} #{$i}");
+                $this->assertEqualsWithDelta($angle, $actual[$i], self::DELTA, "{$key} #{$i}");
             }
         }
     }
 
-    /** @return array<string, array{0: array<string, int>}> */
+    /** @return array<string, array{0: int, 1: int, 2: int}> */
     public static function crowdedRings(): array
     {
         return [
-            '正式資料的量：實作 16、技術 35' => [['implementation' => 16, 'technique' => 35, 'documentation' => 10]],
-            '實作很多，技術圈被往外推' => [['implementation' => 60, 'technique' => 5, 'documentation' => 5]],
-            '三圈都很擠' => [['implementation' => 40, 'technique' => 90, 'documentation' => 120]],
+            '設計稿的量再多一些（6、40、35）' => [6, 40, 35],
+            '中心圈很多，中圈被往外推' => [40, 5, 5],
+            '中圈很多，外圈被往外推' => [5, 60, 5],
+            '三圈都很擠' => [12, 90, 120],
         ];
     }
 
-    /** @param  array<string, int>  $counts */
     #[DataProvider('crowdedRings')]
     #[TestDox('節點多時放大半徑：同圈相鄰節點的距離不小於下限，相鄰兩圈的半徑差不小於下限：$_dataName')]
-    public function test_radii_grow_so_neighbours_do_not_overlap(array $counts)
+    public function test_radii_grow_so_neighbours_do_not_overlap(int $hub, int $middle, int $outer)
     {
-        $layout = (new HomeGraphLayout)->layout($this->nodes($counts), []);
+        [$nodes, $edges] = $this->ringGraph($hub, $middle, $outer);
 
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        $byRing = $this->idsByRing($layout);
+        $this->assertSame(['hub' => $hub, 'middle' => $middle, 'outer' => $outer], array_map('count', $byRing));
         foreach ($layout['rings'] as $k => $ring) {
-            $this->assertGreaterThanOrEqual(HomeGraphLayout::BASE_RADII[$k], $ring['r'], $ring['type']);
+            $this->assertGreaterThanOrEqual(HomeGraphLayout::BASE_RADII[$k], $ring['r'], $ring['key']);
             if ($k > 0) {
-                $this->assertGreaterThanOrEqual($layout['rings'][$k - 1]['r'] + HomeGraphLayout::MIN_RING_GAP - self::DELTA, $ring['r'], $ring['type']);
+                $this->assertGreaterThanOrEqual($layout['rings'][$k - 1]['r'] + HomeGraphLayout::MIN_RING_GAP - self::DELTA, $ring['r'], $ring['key']);
             }
 
-            $points = $this->polar($layout, $ring['type']);
+            $points = $this->polar($layout, $byRing[$ring['key']]);
             $n = count($points);
             for ($i = 0; $i < $n; $i++) {
                 $next = $points[($i + 1) % $n];
@@ -254,7 +508,7 @@ class HomeGraphLayoutTest extends TestCase
                     $layout['positions'][$points[$i]['id']][0] - $layout['positions'][$next['id']][0],
                     $layout['positions'][$points[$i]['id']][1] - $layout['positions'][$next['id']][1],
                 );
-                $this->assertGreaterThanOrEqual(HomeGraphLayout::MIN_NODE_PITCH - self::DELTA, $chord, "{$ring['type']} {$points[$i]['id']}");
+                $this->assertGreaterThanOrEqual(HomeGraphLayout::MIN_NODE_PITCH - self::DELTA, $chord, "{$ring['key']} {$points[$i]['id']}");
                 $this->assertGreaterThan(HomeGraphLayout::NODE_DIAMETER, $chord);
             }
         }
@@ -265,28 +519,37 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('少數節點時半徑維持起始值，不會為了擠不下以外的理由放大')]
     public function test_radii_stay_at_the_base_values_when_there_is_room()
     {
-        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 10, 'technique' => 20, 'documentation' => 10]), []);
+        [$nodes, $edges] = $this->ringGraph(3, 20, 10);
 
-        // 10 個節點、半徑 110：相鄰距離 2·110·sin(18°) = 68 ≥ 60；20 個、半徑 300：94 ≥ 60
+        $layout = (new HomeGraphLayout)->layout($nodes, $edges);
+
+        // 3 個節點、半徑 110：相鄰距離 2·110·sin(60°) = 190 ≥ 60；20 個、半徑 300：94 ≥ 60；10 個、半徑 470：290 ≥ 60
         $this->assertSame([110.0, 300.0, 470.0], array_column($layout['rings'], 'r'));
     }
 
     #[TestDox('沒有節點的那一圈不排，剩下的圈照順序用起始半徑，錯開半格的是剩下的第二圈')]
     public function test_an_empty_ring_is_skipped()
     {
-        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 4, 'documentation' => 4]), []);
+        // 沒有 hub：實作與技術都在中圈，文件在外圈
+        $layout = (new HomeGraphLayout)->layout($this->nodes(['implementation' => 2, 'technique' => 2, 'documentation' => 4]), []);
 
-        $this->assertSame([['type' => 'implementation', 'r' => 110.0], ['type' => 'documentation', 'r' => 300.0]], $layout['rings']);
+        $this->assertSame([['key' => 'middle', 'r' => 110.0], ['key' => 'outer', 'r' => 300.0]], $layout['rings']);
         $this->assertCount(8, $layout['positions']);
         $this->assertSame(2 * (300 + HomeGraphLayout::PADDING), $layout['width']);
-        // 剩下的第二圈（文件）錯開半格：第 0 格在 -π/2 + π/4
-        $angles = array_column($this->polar($layout, 'documentation'), 'angle');
+        // 剩下的第二圈（外圈）錯開半格：第 0 格在 -π/2 + π/4
+        $angles = array_column($this->polar($layout, $this->idsByRing($layout)['outer']), 'angle');
         $this->assertEqualsWithDelta(-M_PI / 2 + M_PI / 4 - 2 * M_PI / 4, $angles[0], self::DELTA);
 
-        foreach ([['technique'], ['implementation'], ['documentation']] as [$only]) {
-            $layout = (new HomeGraphLayout)->layout($this->nodes([$only => 3]), []);
-            $this->assertSame([['type' => $only, 'r' => 110.0]], $layout['rings'], $only);
-        }
+        // 沒有中圈：hub 的鄰居都在外圈
+        [$nodes, $edges] = $this->ringGraph(2, 0, 9);
+        $this->assertSame([['key' => 'hub', 'r' => 110.0], ['key' => 'outer', 'r' => 300.0]], (new HomeGraphLayout)->layout($nodes, $edges)['rings']);
+
+        // 只有一圈
+        $this->assertSame([['key' => 'middle', 'r' => 110.0]], (new HomeGraphLayout)->layout($this->nodes(['technique' => 3]), [])['rings']);
+        $this->assertSame([['key' => 'middle', 'r' => 110.0]], (new HomeGraphLayout)->layout($this->nodes(['implementation' => 3]), [])['rings']);
+        $this->assertSame([['key' => 'outer', 'r' => 110.0]], (new HomeGraphLayout)->layout($this->nodes(['documentation' => 3]), [])['rings']);
+        [$nodes, $edges] = $this->ringGraph(11, 0, 0);
+        $this->assertSame([['key' => 'hub', 'r' => 110.0]], (new HomeGraphLayout)->layout($nodes, $edges)['rings']);
     }
 
     #[TestDox('沒有任何公開節點時，外框是 0×0、沒有圈、沒有座標')]
@@ -341,7 +604,10 @@ class HomeGraphLayoutTest extends TestCase
     public function test_the_layout_does_not_depend_on_input_order()
     {
         mt_srand(7);
-        $nodes = $this->nodes(['implementation' => 12, 'technique' => 25, 'documentation' => 8]);
+        $nodes = array_map(
+            fn (array $node) => str_starts_with($node['id'], 'technique-') && (int) substr($node['id'], 10) % 3 === 0 ? [...$node, 'subtype' => 'packagetool'] : $node,
+            $this->nodes(['implementation' => 12, 'technique' => 25, 'documentation' => 8]),
+        );
         $edges = [];
         for ($i = 0; $i < 70; $i++) {
             $edges[] = $this->edge('technique-'.mt_rand(1, 25), mt_rand(0, 1) ? 'implementation-'.mt_rand(1, 12) : 'documentation-'.mt_rand(1, 8));
@@ -365,10 +631,11 @@ class HomeGraphLayoutTest extends TestCase
     }
 
     /**
-     * 固定種子的隨機小圖：實作 4、技術 6、文件 3，12 條邊都從技術連出去。
+     * 固定種子的隨機小圖：實作 4、技術 6（1 到 3 是 packagetool、4 到 6 是 language）、文件 3，12 條邊都從技術連出去。
+     * 沒有節點到 9 條關係，所以是兩圈：中圈是實作與 language 技術，外圈是 packagetool 技術與文件。
      * `mt_rand` 的序列在同一個種子下是固定的，所以每次都是同一張圖。
      *
-     * @return array{0: list<array{id: string, active: bool}>, 1: list<array{source: string, target: string}>}
+     * @return array{0: list<array{id: string, active: bool, subtype: string|null}>, 1: list<array{source: string, target: string}>}
      */
     private function randomGraph(int $seed): array
     {
@@ -379,25 +646,31 @@ class HomeGraphLayoutTest extends TestCase
             $edges[] = $this->edge('technique-'.mt_rand(1, 6), $other);
         }
 
-        return [$this->nodes(['implementation' => 4, 'technique' => 6, 'documentation' => 3]), $edges];
+        $nodes = [
+            ...array_map(fn (string $id) => $this->node($id), $this->ids('implementation', 4)),
+            ...array_map(fn (string $id, int $i) => $this->node($id, subtype: $i < 3 ? 'packagetool' : 'language'), $this->ids('technique', 6), range(0, 5)),
+            ...array_map(fn (string $id) => $this->node($id), $this->ids('documentation', 3)),
+        ];
+
+        return [$nodes, $edges];
     }
 
     /**
      * 每一張圖的上限是目前排出來的交叉數；起點的交叉數寫在後面，排完一定不比它多。
-     * 這幾張圖分別守住：圓周重心法的結果比起點好（253）、最後一輪比較差時要退回最好的那一輪（83、95、235、381）、
-     * 重心法停住後相鄰互換還能再減少交叉（17、95、381）。
+     * 這幾張圖分別守住：圓周重心法的結果比起點好（1、5）、最後一輪比較差時要退回最好的那一輪（3、6、7、10）、
+     * 重心法停住後相鄰互換還能再減少交叉（5、6、7、10）。
      *
      * @return array<string, array{0: int, 1: int}>
      */
     public static function randomGraphs(): array
     {
         return [
-            '種子 17（起點 10 條）' => [17, 0],
-            '種子 83（起點 3 條，最後一輪 4 條）' => [83, 2],
-            '種子 95（起點 1 條，最後一輪 4 條）' => [95, 0],
-            '種子 235（起點 8 條，最後一輪 11 條）' => [235, 1],
-            '種子 253（起點 6 條）' => [253, 0],
-            '種子 381（起點 5 條，最後一輪 7 條）' => [381, 0],
+            '種子 1（起點 20 條）' => [1, 1],
+            '種子 3（起點 22 條，最後一輪 1 條，最好的是 0 條）' => [3, 0],
+            '種子 5（起點 25 條，重心法 2 輪就停）' => [5, 1],
+            '種子 6（起點 17 條，最後一輪 8 條，最好的 7 條）' => [6, 2],
+            '種子 7（起點 14 條，最後一輪 6 條，最好的 5 條）' => [7, 2],
+            '種子 10（起點 14 條，最後一輪 4 條，最好的 2 條）' => [10, 0],
         ];
     }
 
@@ -418,12 +691,16 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('一對一的邊照 id 排會全部交叉，排完一條都不交叉')]
     public function test_a_reversed_matching_is_untangled()
     {
-        // 實作 i 連技術 (13-i)
-        $nodes = $this->nodes(['implementation' => 12, 'technique' => 12]);
+        // 實作 i（中圈）連套件工具 (13-i)（外圈）
+        $nodes = [
+            ...$this->nodes(['implementation' => 12]),
+            ...array_map(fn (string $id) => $this->node($id, subtype: 'packagetool'), $this->ids('technique', 12)),
+        ];
         $edges = array_map(fn (int $i) => $this->edge("implementation-{$i}", 'technique-'.(13 - $i)), range(1, 12));
 
         $layout = (new HomeGraphLayout)->layout($nodes, $edges);
 
+        $this->assertSame(['middle', 'outer'], $this->ringKeys($layout));
         $this->assertGreaterThan(0, $this->crossings($this->initialPositions($layout), $edges));
         $this->assertSame(0, $this->crossings($layout['positions'], $edges));
     }
@@ -468,7 +745,7 @@ class HomeGraphLayoutTest extends TestCase
     #[TestDox('小圖的相鄰互換在上限之前就收斂，沒有邊的圖只跑一輪')]
     public function test_swapping_converges_before_the_cap_on_small_graphs()
     {
-        foreach ([17, 95, 381] as $seed) {
+        foreach ([5, 7, 10] as $seed) {
             [$nodes, $edges] = $this->randomGraph($seed);
             $layoutter = new HomeGraphLayout;
             $layoutter->layout($nodes, $edges);
@@ -483,23 +760,35 @@ class HomeGraphLayoutTest extends TestCase
         $this->assertSame(0, $layoutter->swapPasses());
     }
 
-    #[TestDox('快取指紋用到的參數包含版本、互換輪數上限與共線的容許誤差')]
+    #[TestDox('快取指紋用到的參數包含版本、分圈的規則、互換輪數上限與共線的容許誤差')]
     public function test_the_fingerprint_parameters_cover_every_tunable()
     {
         $parameters = HomeGraphLayout::parameters();
 
-        foreach ([HomeGraphLayout::LAYOUT_VERSION, HomeGraphLayout::MAX_SWAP_PASSES, HomeGraphLayout::ROUNDS, 1e-7] as $value) {
+        $tunables = [
+            HomeGraphLayout::LAYOUT_VERSION,
+            HomeGraphLayout::RING_KEYS,
+            HomeGraphLayout::NODE_TYPES,
+            HomeGraphLayout::HUB_MIN_DEGREE,
+            HomeGraphLayout::OUTER_TECHNIQUE_SUBTYPES,
+            HomeGraphLayout::MAX_SWAP_PASSES,
+            HomeGraphLayout::ROUNDS,
+            1e-7,
+        ];
+        foreach ($tunables as $value) {
             $this->assertContains($value, $parameters);
         }
     }
 
-    #[TestDox('沒有邊、只有一個節點的圈、兩個節點的圈都排得出來，邊不會讓排版出錯')]
+    #[TestDox('沒有邊、只有一個節點的圈、兩個節點的圈、只有一個 hub 都排得出來，邊不會讓排版出錯')]
     public function test_degenerate_graphs_are_laid_out()
     {
         $cases = [
             '沒有邊' => [$this->nodes(['implementation' => 5, 'technique' => 5]), []],
-            '一圈一個節點' => [$this->nodes(['implementation' => 1, 'technique' => 1, 'documentation' => 1]), [$this->edge('implementation-1', 'technique-1'), $this->edge('technique-1', 'documentation-1')]],
-            '兩個節點的圈' => [$this->nodes(['implementation' => 2, 'technique' => 2]), [$this->edge('implementation-1', 'technique-2'), $this->edge('implementation-2', 'technique-1')]],
+            '一圈一個節點' => [$this->nodes(['implementation' => 1, 'documentation' => 1]), [$this->edge('implementation-1', 'documentation-1')]],
+            '兩個節點的圈' => [$this->nodes(['implementation' => 2, 'documentation' => 2]), [$this->edge('implementation-1', 'documentation-2'), $this->edge('implementation-2', 'documentation-1')]],
+            '中心圈只有一個 hub' => $this->ringGraph(1, 5, 4),
+            '只有 hub 一圈' => $this->ringGraph(11, 0, 0),
             '只有同一圈內的邊' => [$this->nodes(['technique' => 6]), [$this->edge('technique-1', 'technique-4'), $this->edge('technique-2', 'technique-5'), $this->edge('technique-3', 'technique-6')]],
         ];
 
@@ -520,7 +809,8 @@ class HomeGraphLayoutTest extends TestCase
         $published = Documentation::factory()->create(['status' => 1]);
         $draft = Documentation::factory()->create(['status' => 0]);
         $trashedDocumentation = Documentation::factory()->create(['status' => 1]);
-        $technique = Technique::factory()->create();
+        // 技術的分類要從 /api/graph 的 subtype 傳到排版：packagetool 進外圈
+        $technique = Technique::factory()->create(['type' => Scope::factory()->create(['name' => 'packagetool'])->id]);
         $trashedTechnique = Technique::factory()->create();
         $visibleImplementation = Implementation::factory()->create(['is_visible' => true]);
         $hiddenImplementation = Implementation::factory()->create(['is_visible' => false]);
@@ -547,7 +837,9 @@ class HomeGraphLayoutTest extends TestCase
 
         $kept = ["documentation-{$published->id}", "technique-{$technique->id}", "implementation-{$visibleImplementation->id}"];
         $this->assertEqualsCanonicalizing($kept, array_keys($layout['positions']));
-        $this->assertSame(['implementation', 'technique', 'documentation'], array_column($layout['rings'], 'type'));
+        // 實作在中圈，套件工具與文件在外圈
+        $this->assertSame(['middle', 'outer'], $this->ringKeys($layout));
+        $this->assertEqualsCanonicalizing(["documentation-{$published->id}", "technique-{$technique->id}"], $this->idsByRing($layout)['outer']);
         // /api/graph 自己回的座標也是同一批節點
         $withCoordinates = collect($graph['nodes'])->whereNotNull('x')->pluck('id')->all();
         $this->assertEqualsCanonicalizing($kept, $withCoordinates);

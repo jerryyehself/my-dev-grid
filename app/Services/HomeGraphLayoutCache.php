@@ -7,6 +7,7 @@ use App\Models\DocumentationImplementationLink;
 use App\Models\DocumentationTechniqueLink;
 use App\Models\EntityRelation;
 use App\Models\Implementation;
+use App\Models\Scope;
 use App\Models\Technique;
 use App\Models\TechniqueImplementationLink;
 use Illuminate\Contracts\Cache\Repository;
@@ -64,7 +65,7 @@ final class HomeGraphLayoutCache
     /**
      * 目前的版面，必要時先重算。單位 pt，原點在左上角、y 向下，形狀見 `HomeGraphLayout::layout()`。
      *
-     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     public function current(): array
     {
@@ -77,7 +78,7 @@ final class HomeGraphLayoutCache
         }
 
         $layout = $this->layout->layout(
-            array_map(fn (string $id) => ['id' => $id, 'active' => true], $graph['nodes']),
+            array_map(fn (string $id) => ['id' => $id, 'active' => true, 'subtype' => $graph['subtypes'][$id] ?? null], $graph['nodes']),
             array_map(fn (array $pair) => ['source' => $pair[0], 'target' => $pair[1]], $graph['edges']),
         );
 
@@ -126,7 +127,10 @@ final class HomeGraphLayoutCache
      * 沒登入的那一支，技術沒有不公開的狀態。
      * 這裡不呼叫那兩個 scope，因為它們依這次請求有沒有登入而變。
      *
-     * @return array{nodes: list<string>, edges: list<array{0: string, 1: string}>}
+     * `subtypes` 是技術節點所屬分類的名稱（跟 `GET /api/graph` 的 `subtype` 一樣，分類已軟刪除就沒有），
+     * 分圈要用，所以也進指紋：技術換了分類，圈可能跟著變。
+     *
+     * @return array{nodes: list<string>, edges: list<array{0: string, 1: string}>, subtypes: array<string, string>}
      */
     private function publicGraph(): array
     {
@@ -134,9 +138,15 @@ final class HomeGraphLayoutCache
         foreach (Documentation::query()->where('status', Documentation::STATUS_PUBLISHED)->whereNull('citation_key')->pluck('id') as $id) {
             $nodes["documentation-{$id}"] = true;
         }
-        foreach (Technique::query()->pluck('id') as $id) {
+        $scopeNames = Scope::query()->pluck('name', 'id');
+        $subtypes = [];
+        foreach (Technique::query()->pluck('type', 'id') as $id => $scopeId) {
             $nodes["technique-{$id}"] = true;
+            if (isset($scopeNames[$scopeId])) {
+                $subtypes["technique-{$id}"] = (string) $scopeNames[$scopeId];
+            }
         }
+        ksort($subtypes, SORT_STRING);
         foreach (Implementation::query()->where('is_visible', true)->pluck('id') as $id) {
             $nodes["implementation-{$id}"] = true;
         }
@@ -154,7 +164,7 @@ final class HomeGraphLayoutCache
         $ids = array_map('strval', array_keys($nodes));
         sort($ids, SORT_STRING);
 
-        return ['nodes' => $ids, 'edges' => array_values($edges)];
+        return ['nodes' => $ids, 'edges' => array_values($edges), 'subtypes' => $subtypes];
     }
 
     /**
@@ -181,20 +191,21 @@ final class HomeGraphLayoutCache
         }
     }
 
-    /** @param  array{nodes: list<string>, edges: list<array{0: string, 1: string}>}  $graph */
+    /** @param  array{nodes: list<string>, edges: list<array{0: string, 1: string}>, subtypes: array<string, string>}  $graph */
     private function fingerprint(array $graph): string
     {
         return hash('sha256', json_encode([
             HomeGraphLayout::parameters(),
             $graph['nodes'],
             $graph['edges'],
+            $graph['subtypes'],
         ], JSON_THROW_ON_ERROR));
     }
 
     /**
      * 快取裡的版面；沒有，或形狀不對（例如換了格式的舊值）就當作沒有。
      *
-     * @return array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}|null
+     * @return array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}|null
      */
     private function cachedLayout(): ?array
     {
@@ -212,8 +223,8 @@ final class HomeGraphLayoutCache
     }
 
     /**
-     * @param  array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}  $cached
-     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{type: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
+     * @param  array{fingerprint: string, width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}  $cached
+     * @return array{width: float, height: float, center: array{x: float, y: float}, rings: list<array{key: string, r: float}>, positions: array<string, array{0: float, 1: float}>}
      */
     private function withoutFingerprint(array $cached): array
     {
