@@ -47,8 +47,9 @@ use Illuminate\Validation\ValidationException;
  * 判斷不出先後（歷史改寫過、GitHub 查不到站上記的 commit）時，要帶上站上記的那個 commit 確認過才更新
  * （見 `unverifiedBase()`）。
  * 新增與更新時，另外依 front matter 的 `about_techniques`、`about_projects` 補上文章到技術與專案的連結
- * （規則見 `ArticleAboutLinker`），並把內文切成段落單位存進 `article_units`（`ArticleUnitSync`）；
- * 連結（`link`）只寫來源欄位，不讀內容，也就不建這些連結、不存段落單位。
+ * （規則見 `ArticleAboutLinker`），把內文切成段落單位存進 `article_units`（`ArticleUnitSync`），
+ * 並把來源節列的外部來源建成文件、從文章連過去（`ArticleCitationLinker`）；
+ * 連結（`link`）只寫來源欄位，不讀內容，也就不建這些連結、不存段落單位、不同步引文。
  * 來源欄位（`source_*`）不在 `$fillable` 裡，只有這裡用 `forceFill()` 寫。
  */
 final class ArticleSourceService
@@ -95,6 +96,7 @@ final class ArticleSourceService
         private readonly PublishSafetyScanner $scanner,
         private readonly ArticleAboutLinker $aboutLinker,
         private readonly ArticleUnitSync $unitSync,
+        private readonly ArticleCitationLinker $citationLinker,
     ) {}
 
     /**
@@ -173,9 +175,11 @@ final class ArticleSourceService
             }
             $articles[$i] = $article + ['path' => $file['path'], 'sha' => $file['sha']];
         }
+        // 被引用頁面的官方標題也在這裡先抓好：要新建的引文文件才抓，寫入時只拿來用
+        $citationTitles = $this->citationLinker->prefetchTitles(array_column($articles, 'body'));
 
         try {
-            $results = DB::transaction(fn () => $this->write($config, $commit['sha'], $files, $validFiles, $requested, $articles, $importedCommits));
+            $results = DB::transaction(fn () => $this->write($config, $commit['sha'], $files, $validFiles, $requested, $articles, $importedCommits, $citationTitles));
         } catch (UniqueConstraintViolationException) {
             // 同時有另一個請求匯入了同一個 slug
             throw ArticleSourceException::conflict(['items' => ['同一篇文章剛被匯入過。']]);
@@ -208,9 +212,10 @@ final class ArticleSourceService
      * @param  list<array<string, mixed>>  $requested
      * @param  array<int, array<string, mixed>>  $articles
      * @param  array<string, string>  $importedCommits  `importedCommitRelations()` 的結果
+     * @param  array<string, string>  $citationTitles  `ArticleCitationLinker::prefetchTitles()` 的結果
      * @return list<array<string, mixed>>
      */
-    private function write(array $config, string $commitSha, array $files, array $validFiles, array $requested, array $articles, array $importedCommits): array
+    private function write(array $config, string $commitSha, array $files, array $validFiles, array $requested, array $articles, array $importedCommits, array $citationTitles): array
     {
         // 鎖住這個 repo 的來源列再重新判斷狀態：清單是幾秒、幾分鐘前看的，這段時間站上可能被改過
         $rows = $this->sourceRows($config['repo'], lock: true);
@@ -336,6 +341,8 @@ final class ArticleSourceService
                 // 連結只新增、不刪除；警告跟內容掃描的警告放在一起回報
                 $warnings = [...$this->warnings($article), ...$this->aboutLinker->link($documentation, $article['about'])];
                 $this->unitSync->sync($documentation);
+                // 引文跟 about 不同：原稿拿掉一項來源，那條邊也會刪掉（見 ArticleCitationLinker）
+                $warnings = [...$warnings, ...$this->citationLinker->sync($documentation, $article['body_line'], $citationTitles)];
             }
 
             $results[] = [

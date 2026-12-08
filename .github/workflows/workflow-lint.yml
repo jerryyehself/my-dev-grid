@@ -1,0 +1,73 @@
+name: Workflow lint
+
+# GitHub Actions workflow 的靜態檢查：actionlint（語法、運算式、內嵌 shell 的 shellcheck）
+# 與 zizmor（安全面，例如憑證外洩、注入、權限過大）。只在動到 workflow 或 zizmor 設定的
+# pull request 上跑；兩個工具各自一個 job，互不影響。
+#
+# - zizmor 的設定在 .github/zizmor.yml（有明文理由的例外放那裡）。
+# - zizmor 只擋 low 以上的發現；info 等級（例如 deploy-cloud-run.yml 把 repository variables
+#   放進 run 區塊）不擋，要看的話本機跑 `zizmor --offline .github/workflows`。
+# - zizmor 用 --offline：不需要 token、結果固定；代價是需要連線查資料的稽核（例如已知有
+#   漏洞的 action 版本）不會跑，那部分由 dependabot 的 github-actions 更新負責。
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - ".github/workflows/**"
+      - ".github/zizmor.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-lint-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  ACTIONLINT_VERSION: "1.7.12"
+  # actionlint_1.7.12_linux_amd64.tar.gz 的 SHA-256（取自官方 release 的 checksums.txt）
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  ZIZMOR_VERSION: "1.33.1"
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+
+      # runner 內建 shellcheck，actionlint 會用它檢查 run 區塊裡的 shell
+      - name: Run actionlint
+        run: '"$RUNNER_TEMP/actionlint/actionlint" -color'
+
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor
+        run: python3 -m pip install --user "zizmor==${ZIZMOR_VERSION}"
+
+      - name: Run zizmor
+        run: |
+          "$HOME/.local/bin/zizmor" --offline --min-severity low --format plain .github/workflows

@@ -447,6 +447,25 @@ class DeprecatedSystemPredicateTest extends TestCase
         }
     }
 
+    #[TestDox('文章引文的 references 與它的反向，第一次棄用時一定要指定改用對象')]
+    public function test_citation_predicates_require_a_replacement()
+    {
+        $this->actingAsOwner();
+
+        foreach (['references', 'isReferencedBy'] as $name) {
+            $relation = Relation::where('name', $name)->firstOrFail();
+
+            $this->patchJson("/api/relations/{$relation->id}/deprecation", ['deprecated' => true])
+                ->assertUnprocessable()
+                ->assertJsonValidationErrorFor('replaced_by_id');
+            $this->assertFalse($relation->fresh()->isDeprecated(), "{$name} 不該被棄用");
+        }
+
+        // 指定了改用對象就可以棄用，之後依名稱取用的是改用對象
+        [$replacement] = $this->deprecateInFavourOfNewPair('references', 'referencesNext');
+        $this->assertSame($replacement->id, Relation::resolveByName('references')->id);
+    }
+
     #[TestDox('subjectOfProject 棄用後，只有 topic 證據的新配對用改用對象寫；之後有程式證據照樣升成 usedBy')]
     public function test_sync_follows_the_replacement_of_a_deprecated_subject_of_project()
     {

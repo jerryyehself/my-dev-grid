@@ -59,7 +59,7 @@ class VocabularyColumnsHiddenTest extends TestCase
     private const TECHNIQUE_KEYS = ['id', 'type', 'title', 'version', 'note', 'deprecated', 'deprecated_at', 'replaced_by_id', 'created_at', 'updated_at', 'scope'];
 
     /** `/api/graph` 節點的 key，跟 `GraphController::index()` 的 `#[Response]` 一致。 */
-    private const GRAPH_NODE_KEYS = ['id', 'type', 'label', 'created_at', 'added_at', 'updated_at', 'subtype', 'url', 'active', 'deprecated', 'replaced_by'];
+    private const GRAPH_NODE_KEYS = ['id', 'type', 'label', 'created_at', 'added_at', 'updated_at', 'subtype', 'url', 'active', 'deprecated', 'replaced_by', 'x', 'y'];
 
     private Documentation $documentation;
 

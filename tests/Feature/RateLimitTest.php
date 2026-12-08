@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use PHPUnit\Framework\Attributes\TestDox;
+use Tests\Concerns\BypassesDisabledEmailLogin;
 use Tests\TestCase;
 
 /**
@@ -16,6 +17,7 @@ use Tests\TestCase;
  */
 class RateLimitTest extends TestCase
 {
+    use BypassesDisabledEmailLogin;
     use RefreshDatabase;
 
     private function attemptApiLogin(?string $forwardedFor = null)

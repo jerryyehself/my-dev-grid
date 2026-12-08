@@ -36,7 +36,7 @@ jobs:
           outside="$(printf '%s\n' "$files" | grep -v -E '^tests/' | grep -v '^$' || true)"
 
           if [ -n "$outside" ]; then
-            echo "::error::codex/ 分支只能改 tests/ 底下的檔案（見 AGENTS.md）：$(echo $outside)"
+            echo "::error::codex/ 分支只能改 tests/ 底下的檔案（見 AGENTS.md）：$(printf '%s' "$outside" | tr '\n' ' ')"
             exit 1
           fi
           echo "範圍檢查通過"

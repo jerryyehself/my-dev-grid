@@ -6,10 +6,12 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use PHPUnit\Framework\Attributes\TestDox;
+use Tests\Concerns\BypassesDisabledEmailLogin;
 use Tests\TestCase;
 
 class TokenLoginControllerTest extends TestCase
 {
+    use BypassesDisabledEmailLogin;
     use RefreshDatabase;
 
     #[TestDox('登入成功回傳 token，不建立 session')]

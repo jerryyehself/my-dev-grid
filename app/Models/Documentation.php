@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\ArticleCitationLinker;
 use App\Traits\ResolvesPositiveIntegerRouteKeys;
 use Database\Factories\DocumentationFactory;
 use Illuminate\Database\Eloquent\Builder;
@@ -33,6 +34,33 @@ class Documentation extends Model
 
     /** 草稿。從文章來源 repo 匯入的新文章一律是草稿，發布要另外在編輯器做。 */
     public const STATUS_DRAFT = 0;
+
+    /**
+     * 文章引用的文件，發布狀態跟著引用它的文章走（至少一篇已發布、沒刪除的文章引用才公開，`ArticleCitationLinker`）。
+     * 文章的發布狀態改了、被刪除（含強制刪除）或還原，都要重算它引用的文件。放在 model 事件，
+     * 不管從後台 API、artisan 指令還是 tinker 改都算得到；漏一條路，取消發布的文章引用的來源就會一直公開。
+     *
+     * 分類從 `post` 改成別的，就不再是文章：它的引用邊一併刪掉、重算（`unlinkAll()`），
+     * 不然它之後發布時，引用的文件會跟著公開，回填指令（只跑文章）也不會修正。
+     *
+     * 用 query builder 整批改 `status`、`type`（`Documentation::whereKey()->update()`）不會觸發事件，不會重算。
+     * 新建的文件還沒有連出去的邊，不用算；內文改了、或分類改成文章，要重建邊的情況由呼叫端呼叫 `ArticleCitationLinker::sync()`。
+     */
+    protected static function booted(): void
+    {
+        static::updated(function (Documentation $documentation) {
+            $linker = new ArticleCitationLinker;
+            // updated 事件時 getOriginal() 還是改之前的值（存檔完才同步）
+            if ($documentation->wasChanged('type') && self::isArticleType($documentation->getOriginal('type')) && ! $documentation->isArticle()) {
+                $linker->unlinkAll($documentation);
+            }
+            if ($documentation->wasChanged('status')) {
+                $linker->refreshCitedBy($documentation);
+            }
+        });
+        static::deleted(fn (Documentation $documentation) => (new ArticleCitationLinker)->refreshCitedBy($documentation));
+        static::restored(fn (Documentation $documentation) => (new ArticleCitationLinker)->refreshCitedBy($documentation));
+    }
 
     /**
      * 這次請求看不看得到草稿。
@@ -79,9 +107,15 @@ class Documentation extends Model
      */
     public function isArticle(): bool
     {
+        return self::isArticleType($this->type);
+    }
+
+    /** 這個分類 id 是不是文章的分類（最小 id 的 `post`）。 */
+    public static function isArticleType(mixed $type): bool
+    {
         $post = Scope::where('name', 'post')->orderBy('id')->first();
 
-        return $post !== null && (int) $this->type === $post->id;
+        return $post !== null && $type !== null && (int) $type === $post->id;
     }
 
     public function scope()

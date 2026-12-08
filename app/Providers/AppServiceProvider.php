@@ -6,11 +6,14 @@ use App\Http\RefreshTokenCookie;
 use App\Logging\AdminAudit;
 use App\OpenApi\ApiSecurity;
 use App\OpenApi\ProblemDetailsResponses;
+use App\Services\HomeGraphLayoutCache;
 use Dedoc\Scramble\Scramble;
 use Dedoc\Scramble\Support\Generator\OpenApi;
 use Dedoc\Scramble\Support\Generator\SecurityScheme;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\RateLimiter;
@@ -23,7 +26,8 @@ class AppServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        //
+        // 記著「這個請求有沒有改過圖的資料」，整個請求要共用同一個
+        $this->app->singleton(HomeGraphLayoutCache::class);
     }
 
     public function boot(): void
@@ -42,6 +46,8 @@ class AppServiceProvider extends ServiceProvider
             $model::observe(AdminAudit::class);
         }
 
+        $this->configureHomeGraphLayout();
+
         $this->configureApiDocs();
 
         // Cloud Run 在前端（Google Front End）終止 HTTPS，轉給容器的是 http 請求，
@@ -52,6 +58,25 @@ class AppServiceProvider extends ServiceProvider
         // https。本機 APP_URL 是 http://localhost，不受影響。
         if (str_starts_with((string) config('app.url'), 'https://')) {
             URL::forceScheme('https');
+        }
+    }
+
+    /**
+     * 首頁網路圖的座標：寫入請求改了圖的資料，就在送出回應前重算一次，見 HomeGraphLayoutCache。
+     *
+     * `RequestHandled` 在回應產生後、送出前觸發。重算出錯時只記 log，不讓已經成功的寫入變成 500；
+     * 座標會在下一次讀的時候補上。
+     */
+    protected function configureHomeGraphLayout(): void
+    {
+        $layouts = fn (): HomeGraphLayoutCache => $this->app->make(HomeGraphLayoutCache::class);
+
+        Event::listen(RouteMatched::class, fn () => $layouts()->startRequest());
+        Event::listen(RequestHandled::class, fn () => rescue(fn () => $layouts()->finishRequest(), report: true));
+
+        foreach (HomeGraphLayoutCache::WATCHED_MODELS as $model) {
+            $model::saved(fn () => $layouts()->markChanged());
+            $model::deleted(fn () => $layouts()->markChanged());
         }
     }
 
@@ -109,7 +134,7 @@ class AppServiceProvider extends ServiceProvider
                 $openApi->secure(
                     SecurityScheme::http('bearer')
                         ->as(ApiSecurity::BEARER)
-                        ->setDescription('Sanctum API token。由 `POST /auth/login`、`POST /auth/refresh`、`POST /auth/session` 取得，有效 15 分鐘。')
+                        ->setDescription('Sanctum API token。由 `POST /auth/session`、`POST /auth/refresh` 取得，有效 15 分鐘。')
                 );
                 $openApi->components->addSecurityScheme(
                     ApiSecurity::REFRESH_COOKIE,

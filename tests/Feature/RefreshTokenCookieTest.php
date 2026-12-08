@@ -17,6 +17,7 @@ use Laravel\Socialite\Facades\Socialite;
 use Laravel\Socialite\Two\User as SocialiteUser;
 use PHPUnit\Framework\Attributes\TestDox;
 use Symfony\Component\HttpFoundation\Cookie;
+use Tests\Concerns\BypassesDisabledEmailLogin;
 use Tests\TestCase;
 
 /**
@@ -30,6 +31,8 @@ use Tests\TestCase;
  */
 class RefreshTokenCookieTest extends TestCase
 {
+    // 這裡的 email 登入只是取得 refresh token 的捷徑，測的是 refresh／session／logout
+    use BypassesDisabledEmailLogin;
     use RefreshDatabase;
 
     private const PASSWORD = 'correct-password';

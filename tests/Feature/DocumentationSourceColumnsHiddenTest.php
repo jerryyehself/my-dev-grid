@@ -15,13 +15,14 @@ use Tests\TestCase;
 
 /**
  * 文章的匯入來源欄位（`documentations.source_*`）只給匯入程式用，不出現在任何 API 回應裡，
- * 也不能從 API 寫入。
+ * 也不能從 API 寫入。文章引文的去重鍵 `citation_key` 同樣只給引文流程用，一起守：
+ * 它是被引用網址正規化的結果，被引用文件是草稿時，圖譜會遮掉標題與網址，鍵也不能帶出去。
  *
  * 文章會從好幾條路由帶出來（文章本身、技術與實作的詳情、圖譜、最短路徑、述詞的邊），
  * 所以這裡打遍 `api/` 底下每一條 GET 路由，而不是只打文章的端點。路由表裡多了一條
  * GET 路由、這裡沒有對應的網址，測試就失敗，要回來補。
  *
- * 只比對這七個欄位的完整名稱：`relations` 也有 `source_vocabulary`、`source_term`，
+ * 只比對這八個欄位的完整名稱：`relations` 也有 `source_vocabulary`、`source_term`，
  * 那兩個是公開的。
  */
 class DocumentationSourceColumnsHiddenTest extends TestCase
@@ -37,6 +38,7 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
         'source_commit_sha' => 'c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff',
         'source_imported_at' => '2001-02-03 04:05:06',
         'source_body_hash' => 'feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface',
+        'citation_key' => 'srcmark-citation.example/key',
     ];
 
     private const TITLE = 'srcmark-documentation-title';
@@ -90,6 +92,7 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
 
         // 夾具真的寫進去了，不然下面「回應裡沒有這些值」是空轉
         $this->assertSame(self::SOURCE_VALUES['source_key'], $this->documentation->fresh()->source_key);
+        $this->assertSame(self::SOURCE_VALUES['citation_key'], $this->documentation->fresh()->citation_key);
     }
 
     #[TestDox('每條 api 的 GET 路由在這裡都有對應的網址，沒有多餘的項目')]
@@ -155,6 +158,7 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
             'source_commit_sha' => str_repeat('2', 40),
             'source_imported_at' => '2020-01-01 00:00:00',
             'source_body_hash' => str_repeat('3', 64),
+            'citation_key' => 'attempt.example/key',
         ];
 
         $created = $this->postJson('/api/documentations', [

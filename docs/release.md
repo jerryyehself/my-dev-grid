@@ -8,7 +8,7 @@
 
 - `main` 接正式環境部署（§9），`develop` 是開發用的整合分支：合進 `develop` 不會部署到任何地方，只跑 CI。
 - 平常的 PR 從 `origin/develop` 開、對 `develop`，只改文件的也一樣，所以 `main` 上的文件會等到下次上線才更新。clone 裡沒有 `origin/develop` 的話，先 `git fetch origin develop:refs/remotes/origin/develop`。
-- 每週一上線。要不要上線一律先問使用者，就算 CI 全過也一樣。
+- 每週上線一次：這週排定的改動全部合進 `develop` 就上線，不固定在哪一天；到週末還沒全部完成，先問使用者要上已完成的部分，還是延到下週。要不要上線一律先問使用者，就算 CI 全過也一樣。
 - 前後端同一天上線時，後端先上、部署成功後再上前端，前端用到的新 API 才會已經在正式環境。
 - CI 在開往 `main`、`develop`、`release/**` 的 PR 都會跑，所以從 `release/*` 開往 `main` 的上線 PR、開到 release 分支的修正 PR 也會跑。
 - 開往 `main` 的 PR，來源分支只能是 `release/*`、`hotfix/*` 或 `dependabot/*`，由 `.github/workflows/main-source-branch.yml` 的 `main-source-branch` 檢查把關。
@@ -16,7 +16,7 @@
 
 ## 2. 切 release 分支
 
-每週一上線前，從 `develop` 切出這次要上線的分支，上線只看這條分支，`develop` 照常往前：
+每次上線前，從 `develop` 切出這次要上線的分支，上線只看這條分支，`develop` 照常往前：
 
 ```bash
 git fetch origin develop
@@ -90,7 +90,7 @@ git push -u origin release/vX.Y.Z
 ## 10. 資料庫 migration
 
 - 上線 PR 列出這一批所有的 migration（`git diff --name-only origin/main...origin/release/vX.Y.Z -- database/migrations`，沒有就寫「無」）。有 migration 的話，逐支照 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §7 再檢查一次。
-- **分次上線**：資料庫結構的 expand／contract 每一步要分開上線，不能跟前一步在同一個上線 PR 裡。後一步的 PR 要等前一步已經上線（部署成功、流量切到新版）之後才合進 `develop`；等不到下週一的話，先問使用者要不要另外加開一次上線。細節見 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §3.0。
+- **分次上線**：資料庫結構的 expand／contract 每一步要分開上線，不能跟前一步在同一個上線 PR 裡。後一步的 PR 要等前一步已經上線（部署成功、流量切到新版）之後才合進 `develop`；等不到下一次上線的話，先問使用者要不要另外加開一次上線。細節見 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §3.0。
 - **帶 migration 的 PR 合進 `develop`**：合進 `develop` 還不會碰到正式資料庫，真正跑 migration 的是上線那一次。這次的做法有明文規則或已記錄的決定涵蓋（[`conventions/data.md`](conventions/data.md)、[`zero-downtime-migrations.md`](zero-downtime-migrations.md) 的規則，或 issue／PR 裡已經定案的設計），而且 CI 的 sqlite 與 pgsql 都過，就可以直接合進 `develop`，不用先問；找不到明文依據就先問。其他高風險改動（登入與授權、部署管線）合進 `develop` 前照舊先問。
 
 ## 11. 上線前備份

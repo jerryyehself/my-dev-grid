@@ -1,0 +1,8 @@
+# zizmor（GitHub Actions 靜態檢查）的設定，由 .github/workflows/workflow-lint.yml 使用。
+rules:
+  dangerous-triggers:
+    ignore:
+      # codex-scope.yml 刻意用 pull_request_target：要讓 PR 改不掉檢查本身。
+      # 該 workflow 不 checkout、不執行 PR 的任何程式碼，token 只給唯讀，
+      # 理由寫在檔案開頭的註解。
+      - codex-scope.yml

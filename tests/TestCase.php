@@ -4,9 +4,20 @@ namespace Tests;
 
 use App\Models\User;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
+use Tests\Concerns\FakesCitationTitles;
 
 abstract class TestCase extends BaseTestCase
 {
+    use FakesCitationTitles;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // 引文建文件時會去抓被引用那一頁的標題，預設一個請求都不送；要測的測試自己換掉
+        $this->blockCitationTitleFetchingByDefault();
+    }
+
     /**
      * 以（唯一）owner 身分登入目前的測試 request。
      *

@@ -96,9 +96,10 @@ class GuestApiSweepTest extends TestCase
     {
         return [
             // 登入、換發 token
-            'POST api/auth/login' => self::special('登入本來就是給訪客用的；要掛 login limiter（每分鐘 5 次），沒帶帳密回 422。', [
-                ['origin' => false, 'status' => 422],
-            ], ['throttle:login']),
+            'POST api/auth/login' => self::special('email＋密碼登入已停用：email-login.disabled 一律回 404（跟路由不存在一樣）；controller 與 login limiter 保留。', [
+                ['origin' => false, 'status' => 404],
+                ['origin' => true, 'status' => 404],
+            ], ['email-login.disabled', 'throttle:login']),
             'POST api/auth/logout' => self::special('不掛 auth:sanctum，bearer 或 refresh cookie 任一個就能登出自己；改由 Origin 檢查擋掉非前端的請求。', [
                 ['origin' => false, 'status' => 403],
                 ['origin' => true, 'status' => 200],
