@@ -27,6 +27,8 @@ use Tests\TestCase;
  * 另一次是同步改成依證據決定述詞：只在 topic 出現、程式裡（語言統計、套件清單）沒有證據的技術寫 `subjectOfProject`
  * 而不是 `usedBy`。快照只有 36 列的述詞名稱從 usedBy 換成 subjectOfProject，節點、其他欄位與列數都沒動。
  * 這份 fixture 沒有套件資料，所以只有 topic 證據的列比正式資料多。
+ * 再一次是官方文件站的標題從「{技術} 官方文件」改成網站自己的名稱（`SaveReposDataService::OFFICIAL_DOCS`）：
+ * 快照只有那 6 筆 sourcesite 文件的 `title` 換掉（排序跟著標題變），網址、連結與其他列都沒動。
  * 只用自然鍵（標題、版本、git_repo_id、述詞名稱）比對，不比 id：PostgreSQL 的流水號在
  * `RefreshDatabase` 回滾後不會重設，id 在 SQLite 與 PostgreSQL 上會不同。
  */

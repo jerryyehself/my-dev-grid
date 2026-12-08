@@ -4,19 +4,18 @@ namespace Tests;
 
 use App\Models\User;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
-use Tests\Concerns\FakesNeato;
+use Tests\Concerns\FakesCitationTitles;
 
 abstract class TestCase extends BaseTestCase
 {
-    use FakesNeato;
+    use FakesCitationTitles;
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        // 讀圖譜、寫入圖的資料都會排首頁網路圖的版面，會呼叫 Graphviz 的 neato。
-        // 一律用假的，結果才不看這台機器有沒有裝 Graphviz；要測 neato 本身的測試自己換掉
-        $this->fakeNeatoByDefault();
+        // 引文建文件時會去抓被引用那一頁的標題，預設一個請求都不送；要測的測試自己換掉
+        $this->blockCitationTitleFetchingByDefault();
     }
 
     /**

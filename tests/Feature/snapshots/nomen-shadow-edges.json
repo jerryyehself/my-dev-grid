@@ -347,38 +347,38 @@
     ],
     "documentations": [
         {
-            "title": "JavaScript 官方文件",
+            "title": "JavaScript | MDN",
             "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript",
             "scope": "sourcesite",
             "status": 1
         },
         {
-            "title": "PHP 官方文件",
+            "title": "Laravel",
+            "url": "https://laravel.com/docs",
+            "scope": "sourcesite",
+            "status": 1
+        },
+        {
+            "title": "PHP: Documentation",
             "url": "https://www.php.net/docs.php",
             "scope": "sourcesite",
             "status": 1
         },
         {
-            "title": "Python 官方文件",
+            "title": "Python documentation",
             "url": "https://docs.python.org/3/",
             "scope": "sourcesite",
             "status": 1
         },
         {
-            "title": "TypeScript 官方文件",
+            "title": "TypeScript",
             "url": "https://www.typescriptlang.org/docs/",
             "scope": "sourcesite",
             "status": 1
         },
         {
-            "title": "Vue 官方文件",
+            "title": "Vue.js",
             "url": "https://vuejs.org/",
-            "scope": "sourcesite",
-            "status": 1
-        },
-        {
-            "title": "laravel 官方文件",
-            "url": "https://laravel.com/docs",
             "scope": "sourcesite",
             "status": 1
         },

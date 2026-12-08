@@ -1,13 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 838 650" width="838" height="650" role="img">
   <!-- 概念圖：只畫三個基礎類別，加上類別之間的基礎關聯，每條線標一個動詞（述詞）。
        子類（Scope）與述詞子類型不畫在圖上，列在 README 的「Scope」「Relation」兩節的表格。
-       依據：origin/develop（7c678d5），2026-11-24。基礎關聯取自 RelationSeeder 每組類號的第一筆
+       依據：origin/develop（7c678d5），2026-11-24；2026-12-05 加上 Documentation 指回自己的
+       references／isReferencedBy（文章引文，類號 00）。基礎關聯取自 RelationSeeder 每組類號的第一筆
        （子類號 00）：specs／specifiedBy、documents／documentedBy、uses／usedBy、
-       requires／isRequiredBy、descendantOf／ancestorOf。
+       references／isReferencedBy、requires／isRequiredBy、descendantOf／ancestorOf。
        字級：viewBox 寬 838，GitHub 顯示寬度約 838px，所以 SVG 字級就是顯示字級（最小 13px）。
        色票：前端 variables.css 的藏青第二版淺色組；只留一組，背景用滿版色塊，GitHub 深色主題下也看得清楚。 -->
   <title>概念圖：Documentation、Technique、Implementation 三個基礎類別與它們之間的基礎關聯</title>
-  <desc>三個基礎類別兩兩之間各有一對方向相反的箭頭，每支箭頭標示該方向的述詞。Technique 與 Implementation 各有兩支指回自己的迴圈箭頭，代表同一類別裡兩筆紀錄之間的關聯。</desc>
+  <desc>三個基礎類別兩兩之間各有一對方向相反的箭頭，每支箭頭標示該方向的述詞。三個類別各有兩支指回自己的迴圈箭頭，代表同一類別裡兩筆紀錄之間的關聯。</desc>
   <style>
     .bg { fill: #f6f5f2; }
     .node-doc  { fill: #b34f57; }
@@ -53,6 +54,12 @@
   <path class="edge" d="M 260 442 L 570 442" marker-end="url(#arrow)"></path>
   <text class="verb mid" x="415" y="433">usedBy</text>
 
+  <!-- Documentation 指向自己：references／isReferencedBy（文章引用的來源；方塊上方沒有空間，畫在左右兩側） -->
+  <path class="edge" d="M 300 56 C 254 56, 254 92, 300 92" marker-end="url(#arrow)"></path>
+  <text class="verb end" x="248" y="79">references</text>
+  <path class="edge" d="M 530 56 C 576 56, 576 92, 530 92" marker-end="url(#arrow)"></path>
+  <text class="verb" x="584" y="79">isReferencedBy</text>
+
   <!-- Technique 指向自己：requires／isRequiredBy（同一類別裡兩筆紀錄之間的關聯） -->
   <path class="edge" d="M 105 464 C 105 510, 69 510, 69 464" marker-end="url(#arrow)"></path>
   <text class="verb mid" x="87" y="526">requires</text>
@@ -83,7 +90,7 @@
   <text class="legend" x="86" y="573">箭頭從主詞指向受詞，每個方向各一支，標的是那個方向的述詞（例：Implementation uses Technique）</text>
 
   <path class="edge" d="M 40 590 C 40 606, 60 606, 60 590" marker-end="url(#arrow)"></path>
-  <text class="legend" x="86" y="603">指回自己的箭頭：同一個類別裡兩筆紀錄之間的關聯（Documentation 目前沒有這種述詞）</text>
+  <text class="legend" x="86" y="603">指回自己的箭頭：同一個類別裡兩筆紀錄之間的關聯（例：Documentation references Documentation）</text>
 
   <text class="legend" x="30" y="632">圖上只畫基礎類別與基礎關聯；子類與其他述詞列在 README 的表格。</text>
   </g>
