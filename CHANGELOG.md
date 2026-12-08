@@ -4,18 +4,22 @@
 
 格式依循 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號依循[語意化版本](https://semver.org/lang/zh-TW/)。後端與前端（[`my-dev-grid-front`](https://github.com/jerryyehself/my-dev-grid-front)）各自獨立編版號。`v1.0.0` 是網站正式公開（移除 Cloudflare Access）的那一版，在那之前的內部版本都視為預發行，不逐版列出。
 
-## [1.6.0] - 2026-12-07
+## [1.6.0] - 2026-12-08
 
 ### 新增
 
-- `GET /api/graph` 的節點多 `x`、`y`（座標，單位 pt），最上層多 `layout`（`width`、`height`）：由後端用 Graphviz `neato` 排版，登入與否位置相同，只有登入才看得到的節點 `x`／`y` 為 `null`。結果存在既有的 Laravel 快取，不新增資料表；後台寫入的請求、每日 GitHub 同步結束後、讀取時發現公開圖變了，都會重算。排版失敗時 API 照回 200，沿用上一次成功的座標，沒有的話 `layout` 與座標為 `null`（#255、#256）。
-- 正式映像檔安裝 Graphviz，供首頁圖排版使用（#257）。
-- 新增 `ArticleCitationExtractor`：從文章原稿的「來源」或「參考文獻」節抽出被引用的外部網址，回傳原網址、正規化後的去重鍵與行號。這一版還沒接進匯入流程，網站行為不變（#259）。
+- `GET /api/graph` 的節點多 `x`、`y`（座標，單位 pt），最上層多 `layout`：`width`、`height`（外框）、`center`（圓心）、`rings: [{key, r}]`（由內到外有節點的圈與半徑）。座標在 PHP 裡算，不呼叫外部程式；版面是三圈同心圓，節點放哪一圈只看「公開節點之間的直接關係有幾條」：關係最多的一組在 `hub`、其次 `middle`、最少的 `outer`，三圈人數盡量平均，關係數相同的一定同圈，沒有節點的圈不列，種類由前端用顏色分辨。座標只依登入前看得到的公開圖排，登入與否相同；未公開的文件、登入時才看得到的不公開實作、文章引用的外部來源（引文流程建的文件）`x`、`y` 為 `null`。結果存在既有的 Laravel 快取，不新增資料表；後台寫入的請求、每日 GitHub 同步結束後、讀取時發現公開圖變了，都會重算。排版出錯時 API 照回 200，`layout` 與所有 `x`、`y` 為 `null`，其他欄位照常（#255、#256、#266、#269）。
+- 文章引文入庫：`documentations` 新增可為 NULL 的 `citation_key`（去重鍵，不回填，有唯一索引，API 不輸出也不接受寫入）；預設資料新增 `references`／`isReferencedBy` 述詞（文件對文件）。匯入文章與後台新增、修改文章內文時，把「來源」或「參考文獻」節列的外部網址建成文件，文章用 `references` 連過去；既有的同網址文件共用、不改它的欄位。匯入結果多警告：`citation_predicate_missing`、`citation_predicate_deprecated`、`citation_document_deleted`、`citation_key_too_long`、`citation_title_not_applied`。引文建立的文件，至少有一篇已發布的文章引用才公開，文章發布、取消發布、刪除、還原、分類改變時自動重算（#259、#261、#263、#264、#267）。
+- 被引用文件的標題改用那一頁的官方標題：網頁取 `og:title`（沒有才用 `<title>`），arXiv 與 DOI 取書目資料，抓不到時用連結文字、再不行用網址，匯入不會因為抓不到標題而失敗。來源節可寫成 `[說明](網址 "官方標題")` 指定標題。抓標題只連公開網路上的主機（只收 http／https 與預設 port、解析出的位址都要是公開位址並固定連線位址、每一跳轉址重新檢查、有逾時、轉址次數與回應大小上限）。每天同步建的官方文件站，標題從「{技術} 官方文件」改成網站自己的名稱，既有的列在同步時改名（#267）。
+- 新增指令 `articles:sync-citations {--dry-run} {--refresh-titles}`：替已匯入的文章回填引文文件與 `references` 邊，可重跑；`--dry-run` 算出筆數後整批回滾；`--refresh-titles` 替標題還是連結文字或網址的文件重抓官方標題，後台改過的不動（#264、#267）。
+- 資料：把技術「Claude Code」以 `usedBy` 連到三個實作（資料 migration，只新增、可重跑，詳見上線 PR 的 Migration 一節）（#270）。
 - 新增開發用腳本 `scripts/migration-schema-diff.sh`，在本機看單支 migration 前後的結構差異；只允許在 `local`、`testing` 環境執行（#247）。
 
 ### 變更
 
 - 停用 email／密碼登入：`POST /api/auth/login` 與 `POST /auth/login` 一律回 404（跟路由不存在相同），擋在登入次數限制之前；controller 與限流設定保留。Google／LINE 登入、token 更新與登出不受影響。API 文件不再列出 email 登入（#252）。
+- 後台刪除文件改成包在 transaction 裡，刪除與重算被引用文件的狀態一起成功或一起回滾（#264）。
+- 正式映像檔安裝了 Graphviz（#257），但首頁圖排版改成 PHP 算之後（#266）已沒有程式使用，之後的版本會移除。
 - CI：各 workflow 的 `actions/checkout` 加 `persist-credentials: false`，新增 `workflow-lint`（actionlint、zizmor）檢查（#253）。
 - 部署 workflow：migrate、seed、同步三個 Cloud Run Job 補上 `APP_NAME`，讓快取前綴跟網站服務一致（#256）。
 - 升級 `symfony/http-foundation`、`http-kernel`、`routing`、`mailer`，修正相依套件公告（#251）。
