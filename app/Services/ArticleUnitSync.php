@@ -96,7 +96,7 @@ final class ArticleUnitSync
                 'level' => $unit['level'],
                 'heading' => $unit['heading'],
                 'content' => $unit['content'],
-                'content_hash' => self::contentHash($unit['heading'], $unit['content'], array_column($unit['footnotes'], 'content')),
+                'content_hash' => self::unitHash($unit),
                 'is_container' => $unit['is_container'],
                 'footnotes' => $unit['footnotes'] === [] ? null : $unit['footnotes'],
                 'chunks' => $unit['chunks'],
@@ -119,6 +119,17 @@ final class ArticleUnitSync
                 $row->save();
             }
         }
+    }
+
+    /**
+     * 切出來的一個單位存進 `content_hash` 的值。匯入清單的差異摘要（`ArticleChangeSummary`）也用它，
+     * 跟資料庫裡存的值比對，所以兩邊一定要算同一個。
+     *
+     * @param  array{heading: string|null, content: string, footnotes: list<array{content: string}>}  $unit
+     */
+    public static function unitHash(array $unit): string
+    {
+        return self::contentHash($unit['heading'], $unit['content'], array_column($unit['footnotes'], 'content'));
     }
 
     /**

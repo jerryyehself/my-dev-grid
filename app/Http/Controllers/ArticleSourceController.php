@@ -19,10 +19,17 @@ class ArticleSourceController extends Controller
             .'`site_deleted`（站上已刪除，不會再匯入）、`removed`（站上有連結，來源已經沒有這篇）、'
             .'`invalid`（不能匯入，原因在 `reason`）。`conflict` 的項目附上 `site_version`（站上目前標題、日期與內文的版本），'
             .'要覆蓋時匯入請求原樣帶回；其他狀態是 null。`warnings` 是發布前要人工確認的內容（疑似憑證、email 等），只提醒不阻擋。'
+            .'`changed`、`conflict` 的項目另外附上這次匯入會改什麼（其他狀態兩者都是 null，不含內文）：'
+            .'`change_reason` 的 `front_matter_fields` 列出跟站上不同的欄位（`title`、`creation_date`，'
+            .'以及來源新增了站上沒看過名稱的 `about_techniques`、`about_projects`），`body_changed` 是內文有沒有變；'
+            .'兩者都是空的、`false` 時，差異只在匯入不會用到的地方（例如拿掉或調換 `about_*` 的名稱）。'
+            .'`paragraph_summary` 是內文切成段落後跟站上現有的段落比較的結果：`changed`（內容變了）、`added`、`removed`、'
+            .'`id_only_changed`（只有段落 ID `{#id}` 不同）的數量，四者互不重疊；`changed_titles` 是內容變了的段落標題（最多 20 個，導言記為「導言」）。'
+            .'站上這篇還沒有段落資料時 `paragraph_summary` 是 null。標題與內文同時大改的段落會算成一個移除加一個新增。'
             .'需要登入。來源未設定回 503（`reason: not_configured`）；GitHub 拒絕或出錯回 502，被 GitHub 限流回 503，'
             .'`reason` 說明是哪一種。',
     )]
-    #[Response(200, type: 'array{repo: string, commit_sha: string, fetched_at: string, items: list<array{key: string|null, path: string, blob_sha: string|null, title: string|null, status: "new"|"changed"|"unchanged"|"removed"|"site_deleted"|"conflict"|"possible_match"|"invalid", site_version: string|null, documentation_id: int|null, published: bool|null, reason: string|null, reason_message: string|null, warnings: list<array{code: string, message: string, line: int|null}>}>}')]
+    #[Response(200, type: 'array{repo: string, commit_sha: string, fetched_at: string, items: list<array{key: string|null, path: string, blob_sha: string|null, title: string|null, status: "new"|"changed"|"unchanged"|"removed"|"site_deleted"|"conflict"|"possible_match"|"invalid", site_version: string|null, documentation_id: int|null, published: bool|null, reason: string|null, reason_message: string|null, warnings: list<array{code: string, message: string, line: int|null}>, change_reason: array{front_matter_fields: list<"title"|"creation_date"|"about_techniques"|"about_projects">, body_changed: bool}|null, paragraph_summary: array{changed: int, added: int, removed: int, id_only_changed: int, changed_titles: list<string>}|null}>}')]
     #[Response(502, 'GitHub 拒絕請求或回應錯誤，`reason` 說明是哪一種（例如 token 無效、沒有權限、找不到 repo）。')]
     #[Response(503, '文章來源未設定，或被 GitHub 限流（帶 `Retry-After`）。')]
     public function index(ArticleSourceService $articleSources): JsonResponse
