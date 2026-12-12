@@ -20,6 +20,7 @@
   - 需要的對照表寫成 migration 自己的常數，當成當時的快照，不要引用程式裡的常數：`2026_09_30_190200_merge_duplicate_techniques.php` 的 `AUTHORITY`。
   - 全新的資料庫要能直接跑過：資料不存在時就跳過（`if (! DB::table('techniques')->exists()) return;`）。
   - 有 `down()`。會刪資料或改寫資料的，先把原值備份到暫存表，`down()` 照備份還原（`merge_duplicate_techniques` 的 `technique_merge_backups`）。
+    - 例外：只改寫少數幾列，舊值能由 `up()` 的篩選條件唯一決定（例如固定常數），而且改過的列帶有記號、`down()` 能憑記號精確找回並還原時，可以不建備份表。`2026_12_12_000000_change_vitest_and_postgresql_edges_to_used_by.php` 是這種情況：舊值固定是 `subjectOfProject`、`manually_set_at` 為 null，`down()` 只還原帶 `manually_set_at = 2026-12-12 00:00:00` 的列。舊值不固定、或找不回是哪幾列改過的，照上面建備份表。
   - 補一個測試，跑 `up()`、`down()` 驗證資料：`FixUsesRelationDirectionMigrationTest`、`MergeDuplicateTechniquesMigrationTest`。
 - README 兩張 ER 圖（`docs/readme/er_model_*.svg`）不畫資料表與欄位：概念圖畫基礎類別與基礎述詞，機制圖畫類別階層、述詞三元組與兩種邊。只有這些改變時（新增或刪除基礎類別、基礎述詞，或改變述詞、邊的組成方式），同一個 PR 一起改圖，子類與子述詞的表格也一起改；當下改不了，就開 issue 寫明圖上哪裡要改。只加欄位或資料表不用改圖。
 - 想看這一支 migration 前後的結構差異（資料表、欄位、索引、外鍵），在本機跑 `scripts/migration-schema-diff.sh <migration>`，用法與限制見 [`docs/zero-downtime-migrations.md`](../zero-downtime-migrations.md) §5.5。
