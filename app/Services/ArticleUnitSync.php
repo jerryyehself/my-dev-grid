@@ -124,6 +124,8 @@ final class ArticleUnitSync
     /**
      * 切出來的一個單位存進 `content_hash` 的值。匯入清單的差異摘要（`ArticleChangeSummary`）也用它，
      * 跟資料庫裡存的值比對，所以兩邊一定要算同一個。
+     * 改這個函式的算法（或 `ArticleUnitSplitter` 的切法）時，要把 `ArticleSourceService::PARSER_VERSION` 加一：
+     * 清單的解析快取裡存著舊算法算出的 `content_hash`，不加的話會跟站上新存的值對不上。
      *
      * @param  array{heading: string|null, content: string, footnotes: list<array{content: string}>}  $unit
      */

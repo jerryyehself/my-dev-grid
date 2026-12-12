@@ -18,12 +18,26 @@ use App\Models\Nomen;
  * 比對用的資料全是已經下載、已經讀進資料庫的，不會多打 GitHub。清單上每個項目最後只輸出數量與標題，不輸出內文。
  *
  * 單位怎麼對上跟匯入時（`ArticleUnitSync`）的前兩步一致：先比 ID，再比父單位相同的標題，只有還沒有 ID 的舊單位
- * 能走第二步。再多一步比整份內容雜湊（標題與內文都不變，只有位置或父單位變）。不做第三步的內容相似度，
- * 因為它需要內文，而摘要不存內文：標題跟內文同時大改的單位，這裡算成一個移除加一個新增，匯入實際會把它當成同一個。
+ * 能走第二步；兩步照匯入的順序（標題那步對所有新單位跑完，才輪到雜湊那步）輪流跑到沒有新的配對。
+ * 不做第三步的內容相似度，因為它需要內文，而摘要不存內文。跟匯入實際寫入的結果會有這幾處不同：
+ * - 沒有 ID 的單位只改了標題（內文不變或只改一點，內文有 20 字以上時匯入靠相似度對上），摘要算成一個移除加一個新增，
+ *   匯入實際會當成同一列（`changed`）。H2 改標題時底下的 H3 對不上父單位，一起算成移除加新增。
+ *   標題與內文同時大改時匯入也對不上，這時兩邊一致。
+ * - 摘要多一步整份雜湊（標題與內文都不變、只換了位置或父單位）：內文少於 20 字的單位換父單位時，摘要算沒有變動，
+ *   匯入會移除舊列、另建新列。
+ * - 新單位的 ID 對上站上已經標成移除的列時，匯入會復原那一列；摘要不看已移除的單位，算成新增，
+ *   而且它的標題可能先跟一個沒有 ID 的單位對上。
+ *
+ * `id_only_changed` 只指「舊單位沒有 ID、新版補上 ID，標題與內容不變」（原稿第一次補寫 `{#id}`）。
+ * 換掉或拿掉 ID 的單位，匯入也是新建一列、舊的標成移除，這裡一樣算一個新增加一個移除。
  *
  * `about_*` 的比對對象是 `nomens` 裡這篇文章看過的名稱（匯入時記的，不刪列），不是來源舊版：舊版 front matter
  * 沒有存。所以新增的名稱看得出來，拿掉或調換順序的看不出來（匯入本來也不會因此刪連結），這種差異
- * 在清單上會是 `front_matter_fields` 空、`body_changed` 為 false。
+ * 在清單上會是 `front_matter_fields` 空、`body_changed` 為 false。`nomens` 建立之前匯入、之後沒有重新匯入的文章，
+ * 或當時影子寫入失敗的，沒有任何列，`about_*` 的每個名稱都會顯示成新增，即使匯入不會多建連結。
+ *
+ * 摘要的內容（`digest()`）跟解析結果一起依 blob SHA 快取；改了 `ArticleUnitSplitter` 的切法或 `ArticleUnitSync::unitHash()`
+ * 的算法，要把 `ArticleSourceService::PARSER_VERSION` 加一，不然快取裡舊算法的雜湊會跟站上存的新雜湊對不上。
  *
  * @phpstan-type Digest array{body_hash: string, creation_date: string|null, about: array{techniques: list<string>, projects: list<string>}, units: list<array{unit_id: string|null, heading: string|null, parent_index: int|null, content_hash: string}>}
  * @phpstan-type Reason array{front_matter_fields: list<string>, body_changed: bool}
@@ -191,15 +205,18 @@ final class ArticleChangeSummary
             }
         }
 
-        // 跟匯入時一樣，只有還沒有 ID 的舊單位能走標題與雜湊這兩步
+        // 跟匯入時一樣，只有還沒有 ID 的舊單位能走標題與雜湊這兩步；每一輪先把標題那一步對所有新單位跑完，
+        // 再跑雜湊那一步，輪流跑到沒有新的配對為止（匯入的第 2、3 步也是這個順序，雜湊那步先搶會讓標題對得上的單位落空）
         do {
             $before = count($matches);
             foreach ($units as $index => $unit) {
-                if (isset($matches[$index])) {
-                    continue;
+                if (! isset($matches[$index]) && ($found = $this->matchByHeading($unit, $stored, $matches, $taken)) !== null) {
+                    $matches[$index] = $found;
+                    $taken[$found] = true;
                 }
-                $found = $this->matchByHeading($unit, $units, $stored, $matches, $taken) ?? $this->matchByHash($unit, $stored, $taken);
-                if ($found !== null) {
+            }
+            foreach ($units as $index => $unit) {
+                if (! isset($matches[$index]) && ($found = $this->matchByHash($unit, $stored, $taken)) !== null) {
                     $matches[$index] = $found;
                     $taken[$found] = true;
                 }
@@ -215,12 +232,11 @@ final class ArticleChangeSummary
      * 父單位相同（都沒有，或父單位已經對上同一個）、正規化後的標題相同。父單位還沒對上就先跳過。
      *
      * @param  array{heading: string|null, parent_index: int|null}  $unit
-     * @param  list<array{parent_index: int|null}>  $units
      * @param  list<Stored>  $stored
      * @param  array<int, int>  $matches
      * @param  array<int, true>  $taken
      */
-    private function matchByHeading(array $unit, array $units, array $stored, array $matches, array $taken): ?int
+    private function matchByHeading(array $unit, array $stored, array $matches, array $taken): ?int
     {
         if ($unit['heading'] === null) {
             return null;

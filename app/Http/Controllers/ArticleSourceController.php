@@ -24,8 +24,11 @@ class ArticleSourceController extends Controller
             .'以及來源新增了站上沒看過名稱的 `about_techniques`、`about_projects`），`body_changed` 是內文有沒有變；'
             .'兩者都是空的、`false` 時，差異只在匯入不會用到的地方（例如拿掉或調換 `about_*` 的名稱）。'
             .'`paragraph_summary` 是內文切成段落後跟站上現有的段落比較的結果：`changed`（內容變了）、`added`、`removed`、'
-            .'`id_only_changed`（只有段落 ID `{#id}` 不同）的數量，四者互不重疊；`changed_titles` 是內容變了的段落標題（最多 20 個，導言記為「導言」）。'
-            .'站上這篇還沒有段落資料時 `paragraph_summary` 是 null。標題與內文同時大改的段落會算成一個移除加一個新增。'
+            .'`id_only_changed`（站上的段落沒有 ID、新版補上 ID，標題與內容不變）的數量，四者互不重疊；換掉或拿掉 ID 的段落算一個移除加一個新增；'
+            .'`changed_titles` 是內容變了的段落標題（最多 20 個，導言記為「導言」）。站上這篇還沒有段落資料時 `paragraph_summary` 是 null。'
+            .'段落只比 ID、標題與內容的雜湊，不比內容的相似度：沒有 ID 的段落只改了標題，會算成一個移除加一個新增'
+            .'（匯入實際會當成同一段更新），底下的 H3 也一起算；標題與內文同時大改的段落匯入也會建新的，兩邊一致。'
+            .'`about_*` 與站上比對的是這篇文章匯入時記下的名稱，這個功能上線之前匯入、之後沒有重新匯入的文章，名稱會全部顯示成新增。'
             .'需要登入。來源未設定回 503（`reason: not_configured`）；GitHub 拒絕或出錯回 502，被 GitHub 限流回 503，'
             .'`reason` 說明是哪一種。',
     )]
