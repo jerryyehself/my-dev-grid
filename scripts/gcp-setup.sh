@@ -83,12 +83,16 @@ echo "==> 4. Secret Manager (APP_KEY generated here — not reused from any loca
 APP_KEY="base64:$(openssl rand -base64 32)"
 printf '%s' "$APP_KEY"    | gcloud secrets create APP_KEY     --data-file=-
 printf '%s' "$DB_PASSWORD" | gcloud secrets create DB_PASSWORD --data-file=-
-echo "NOTE: GITHUB_TOKEN, GITHUB_ARTICLES_TOKEN, GOOGLE_CLIENT_SECRET, LINE_CLIENT_SECRET are not created here —"
+echo "NOTE: GITHUB_TOKEN, GITHUB_ARTICLES_TOKEN, GOOGLE_CLIENT_SECRET, LINE_CLIENT_SECRET, API_PROXY_SECRET are not created here —"
 echo "      paste them in yourself once you have real values:"
 echo "      printf '%s' 'ghp_...'  | gcloud secrets create GITHUB_TOKEN         --data-file=-"
 echo "      printf '%s' 'github_pat_...' | gcloud secrets create GITHUB_ARTICLES_TOKEN --data-file=-"
 echo "      printf '%s' 'GOCSPX-...' | gcloud secrets create GOOGLE_CLIENT_SECRET --data-file=-"
 echo "      printf '%s' '...'      | gcloud secrets create LINE_CLIENT_SECRET   --data-file=-"
+echo "      printf '%s' '<output of: openssl rand -hex 32>' | gcloud secrets create API_PROXY_SECRET --data-file=-"
+echo "      (API_PROXY_SECRET is shared with the api-proxy Worker (cloudflare/api-proxy/), at least 32 chars. Optional for the app:"
+echo "       unset = forwarded client-IP headers are not trusted. But deploy-cloud-run.yml lists it under secrets, so create it"
+echo "       before the first deploy, and keep the value: the Worker's PROXY_SECRET must be the same.)"
 
 echo "==> 5. Runtime service account"
 gcloud iam service-accounts create "$RUNTIME_SA" \
