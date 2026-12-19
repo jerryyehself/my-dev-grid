@@ -162,6 +162,15 @@ class AppServiceProvider extends ServiceProvider
             ->withOperationTransformers(ApiSecurity::class);
     }
 
+    /** API 前面那層轉發（Cloudflare Worker）帶來的共享密鑰，見 clientIp()。 */
+    public const PROXY_SECRET_HEADER = 'X-Api-Proxy-Secret';
+
+    /** 轉發層填的真實用戶端 IP，只在密鑰相符時採用，見 clientIp()。 */
+    public const PROXY_CLIENT_IP_HEADER = 'X-Api-Proxy-Client-Ip';
+
+    /** 共享密鑰的最短長度；比這短的設定當成沒設，免得被猜中。 */
+    public const PROXY_SECRET_MIN_LENGTH = 32;
+
     /**
      * 取得用來當 rate limit key 的用戶端 IP。
      *
@@ -169,11 +178,24 @@ class AppServiceProvider extends ServiceProvider
      * 左邊的值則是用戶端自己送來的、不可信。所以優先取最右邊那個合法 IP；
      * 沒有這個 header（本機、測試、直連）時退回 $request->ip()。
      *
+     * API 前面再加一層轉發（自己的網域經 Cloudflare Worker 轉給 run.app）時，連到
+     * Google 前端的是 Cloudflare，最右邊會變成 Cloudflare 的 IP，所有訪客共用同一個
+     * 桶子。所以設定了 `services.api_proxy.secret`、而且請求帶的密鑰標頭跟它相符時，
+     * 改用轉發層填的用戶端 IP 標頭（轉發層取自 Cloudflare 的 CF-Connecting-IP，並丟掉
+     * 用戶端自己送來的同名標頭）。直接打 run.app 的人不知道密鑰，偽造這兩個標頭也
+     * 只會走回下面的舊邏輯。標頭的 IP 不合法時同樣退回舊邏輯。
+     *
      * 若之後在 Cloud Run 前面再加 Load Balancer，最右邊會變成 LB 的 IP，
      * 這裡要改成往左數一個。
      */
     public static function clientIp(Request $request): string
     {
+        $proxied = self::proxiedClientIp($request);
+
+        if ($proxied !== null) {
+            return $proxied;
+        }
+
         $forwarded = (string) $request->headers->get('X-Forwarded-For', '');
         $last = trim(Arr::last(explode(',', $forwarded)) ?? '');
 
@@ -182,5 +204,29 @@ class AppServiceProvider extends ServiceProvider
         }
 
         return (string) $request->ip();
+    }
+
+    /**
+     * 轉發層填的用戶端 IP；沒設定密鑰、密鑰不符或 IP 不合法時回 null。
+     */
+    private static function proxiedClientIp(Request $request): ?string
+    {
+        $secret = config('services.api_proxy.secret');
+
+        // env() 會把 "true"、"null" 這類字串轉成 bool／null，所以先確認是字串
+        if (! is_string($secret) || strlen($secret) < self::PROXY_SECRET_MIN_LENGTH) {
+            return null;
+        }
+
+        $given = (string) $request->headers->get(self::PROXY_SECRET_HEADER, '');
+
+        // hash_equals：比對時間不隨相符的字元數變化，不能用來一個字一個字猜密鑰
+        if (! hash_equals($secret, $given)) {
+            return null;
+        }
+
+        $ip = trim((string) $request->headers->get(self::PROXY_CLIENT_IP_HEADER, ''));
+
+        return filter_var($ip, FILTER_VALIDATE_IP) !== false ? $ip : null;
     }
 }
