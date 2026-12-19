@@ -63,8 +63,11 @@ name: Deploy to Cloud Run
 #
 # No repository *secrets* are needed — app secrets (APP_KEY, DB_PASSWORD,
 # GITHUB_TOKEN, GITHUB_ARTICLES_TOKEN, GOOGLE_CLIENT_SECRET,
-# LINE_CLIENT_SECRET) live in Secret Manager and are wired in via
+# LINE_CLIENT_SECRET, API_PROXY_SECRET) live in Secret Manager and are wired in via
 # --set-secrets/secrets below, never copied through GitHub.
+# API_PROXY_SECRET 是 API 自訂網域那層轉發（cloudflare/api-proxy/ 的 Worker）跟後端
+# 共用的密鑰，只給服務（Job 不接 HTTP 請求，用不到）；建立順序見
+# docs/deployment-gcp.md「API 自訂網域（Cloudflare Worker）」。
 # 注意：secrets 區塊列的每一個機密都必須已經在 Secret Manager 建好、至少有一個版本，
 # 執行用 service account 也要讀得到；少一個，新 revision 就起不來，這次部署失敗
 # （流量留在原本的 revision）。
@@ -279,6 +282,8 @@ jobs:
             GITHUB_ARTICLES_REPO=${{ vars.ARTICLES_SOURCE_REPO }}
           # GITHUB_ARTICLES_TOKEN／GITHUB_ARTICLES_REPO 只給服務（匯入文章是服務上的功能），
           # 下面每天同步的 Job 用不到，刻意不給。
+          # API_PROXY_SECRET 也只給服務：它只用在判斷 HTTP 請求的用戶端 IP（限流與日誌，
+          # AppServiceProvider::clientIp()），migration、seeder、同步的 Job 都不接請求。
           secrets: |
             APP_KEY=APP_KEY:latest
             DB_PASSWORD=DB_PASSWORD:latest
@@ -286,6 +291,7 @@ jobs:
             GITHUB_ARTICLES_TOKEN=GITHUB_ARTICLES_TOKEN:latest
             GOOGLE_CLIENT_SECRET=GOOGLE_CLIENT_SECRET:latest
             LINE_CLIENT_SECRET=LINE_CLIENT_SECRET:latest
+            API_PROXY_SECRET=API_PROXY_SECRET:latest
           flags: >-
             --add-cloudsql-instances=${{ vars.CLOUD_SQL_CONNECTION_NAME }}
             --allow-unauthenticated
