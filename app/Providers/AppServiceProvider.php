@@ -56,8 +56,23 @@ class AppServiceProvider extends ServiceProvider
         // bootstrap/app.php 的 trustProxies 刻意只信任 X-Forwarded-For（不信任
         // Proto），所以這裡依 APP_URL 決定：APP_URL 是 https 就強制所有產生的網址用
         // https。本機 APP_URL 是 http://localhost，不受影響。
-        if (str_starts_with((string) config('app.url'), 'https://')) {
+        //
+        // 主機也固定用 APP_URL 的：API 前面再加一層轉發（自己的網域轉給
+        // run.app）時，容器收到的 Host 是 run.app，回呼網址若跟著請求走，Google／LINE
+        // 會把瀏覽器導回 run.app，而導向時存在 session 的 state 與 PKCE verifier 屬於
+        // 瀏覽器當下連的那個主機，回呼讀不到就登入失敗。只取 scheme、主機與 port，
+        // APP_URL 多打的尾端斜線或路徑不會跑進網址；取不出主機就維持跟著請求走。
+        $appUrl = (string) config('app.url');
+
+        if (str_starts_with($appUrl, 'https://')) {
             URL::forceScheme('https');
+
+            $host = parse_url($appUrl, PHP_URL_HOST);
+            $port = parse_url($appUrl, PHP_URL_PORT);
+
+            if (is_string($host) && $host !== '') {
+                URL::useOrigin('https://'.$host.(is_int($port) ? ':'.$port : ''));
+            }
         }
     }
 
