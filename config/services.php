@@ -49,6 +49,13 @@ return [
         'ref' => env('GITHUB_ARTICLES_REF') ?: 'main',
     ],
 
+    // API 前面那層轉發（Cloudflare Worker，原始碼在 cloudflare/api-proxy/）跟後端共用的密鑰。
+    // 請求帶的密鑰相符時，rate limit 與日誌改用轉發層填的用戶端 IP，見
+    // AppServiceProvider::clientIp()。沒設、空字串或短於 32 字元都當成沒設，維持原本的判斷。
+    'api_proxy' => [
+        'secret' => env('API_PROXY_SECRET') ?: null,
+    ],
+
     // Google 是 Socialite 內建 driver，不需要額外套件。
     'google' => [
         'client_id' => env('GOOGLE_CLIENT_ID'),

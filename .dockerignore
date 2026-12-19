@@ -25,3 +25,6 @@ tests
 
 docs
 *.md
+
+# API 自訂網域的轉發 Worker（部署到 Cloudflare，不在後端映像檔裡執行）
+cloudflare
