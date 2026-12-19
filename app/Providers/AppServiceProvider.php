@@ -13,6 +13,7 @@ use Dedoc\Scramble\Support\Generator\SecurityScheme;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Event;
@@ -73,6 +74,13 @@ class AppServiceProvider extends ServiceProvider
             if (is_string($host) && $host !== '') {
                 URL::useOrigin('https://'.$host.(is_int($port) ? ':'.$port : ''));
             }
+
+            // 分頁連結的根網址：Laravel 預設用 $request->url()，那個取的是請求本身的
+            // scheme 與主機（http 的 run.app），不受 forceScheme／useOrigin 影響，
+            // 連結會把用戶端導回 run.app。改走 URL::current()，它經 url() 的規則，
+            // 會套用上面的 scheme 與主機。行為維持跟 url() 一致：不含查詢字串、不留尾端斜線
+            // （查詢字串由 Paginator 的 queryStringResolver 另外帶）。
+            Paginator::currentPathResolver(fn () => rtrim(URL::current(), '/'));
         }
     }
 
