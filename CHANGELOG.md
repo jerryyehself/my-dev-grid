@@ -4,6 +4,23 @@
 
 格式依循 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號依循[語意化版本](https://semver.org/lang/zh-TW/)。後端與前端（[`my-dev-grid-front`](https://github.com/jerryyehself/my-dev-grid-front)）各自獨立編版號。`v1.0.0` 是網站正式公開（移除 Cloudflare Access）的那一版，在那之前的內部版本都視為預發行，不逐版列出。
 
+## [1.7.0] - 2026-12-19
+
+### 新增
+
+- `GET /api/article-sources` 上狀態是 `changed`、`conflict` 的項目多兩個欄位：`change_reason`（哪些 front matter 欄位不同、內文有沒有變）與 `paragraph_summary`（段落變動、新增、移除、只改 ID 各幾段，以及變動段落的標題，最多 20 個）；其他狀態兩個欄位為 `null`。新版原稿的解析結果多存一份不含內文的摘要（解析版本 3 → 4），列清單時不多打 GitHub，沒有 migration（#275）。
+- 新增 API 轉發用的 Cloudflare Worker（`cloudflare/api-proxy/`）：把自訂網域收到的請求轉發到後端 origin，並帶共享密鑰與真實用戶端 IP。後端新增 `services.api_proxy.secret`（環境變數 `API_PROXY_SECRET`，預設未設定＝行為不變）；設定後，只有請求帶的密鑰相符且 IP 合法時，限流才改用 Worker 傳來的用戶端 IP，否則維持原本取 `X-Forwarded-For` 最右邊（#280）。
+- `docs/deployment-gcp.md` 新增「API 自訂網域（Cloudflare Worker）」一節（#281）。
+
+### 變更
+
+- `APP_URL` 是 `https://` 開頭時，產生的網址（含 OAuth 回呼網址）的 scheme、主機與 port 固定用 `APP_URL`，不再跟著請求的 Host；`APP_URL` 跟請求 Host 相同時輸出不變，本機 http 不受影響（#278）。
+- 分頁連結的路徑改由統一的解析器產生，跟上面的網址規則一致（#281）。
+- 部署 workflow：Cloud Run 服務的 secrets 多帶 `API_PROXY_SECRET`（只給服務，Job 不給）；CI 新增 `api-proxy` job 跑 Worker 的測試；後端映像排除 `cloudflare/` 目錄（#281）。
+- 資料：把技術「vitest」連到 `my-dev-grid-front`、「postgresql」連到 `my-dev-grid` 的兩條邊，述詞從 `subjectOfProject` 改成 `usedBy`（資料 migration，只改這兩列的述詞，可重跑，詳見上線 PR 的 Migration 一節）（#272）。
+- 升級相依套件，修補已公開的公告（只動 `composer.lock`）：`laravel/framework` 13.46.0、`guzzlehttp/guzzle`、`league/commonmark`、`nesbot/carbon`、`phpseclib/phpseclib`（#273）；2026-12-19 公布的 `guzzlehttp/guzzle`、`symfony/*`、`vlucas/phpdotenv` 公告（#279）；開發用的 `laravel/pint`（#277）。
+- 文件：資料規則補上改寫少數幾列時可不建備份表的例外（#274）。
+
 ## [1.6.0] - 2026-12-08
 
 ### 新增
@@ -251,6 +268,7 @@ GitHub 同步
 - CORS 只放行前端網址，refresh、session、登出只接受 `Origin` 等於前端網址的請求（commit `38b9e19`, #70, #85）。
 - 升級 `league/commonmark` 至 2.10.3，修正兩個安全公告（#86）。
 
+[1.7.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.7.0
 [1.6.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.6.0
 [1.5.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.5.0
 [1.4.1]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.4.1

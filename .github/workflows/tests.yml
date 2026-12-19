@@ -27,6 +27,12 @@ name: Tests
 # APP_ENV=local (`config/scramble.php`), so the SQLite leg also exports the
 # OpenAPI document with `scramble:export` and uploads it as the `openapi`
 # artifact of the run.
+#
+# api-proxy job：跑 cloudflare/api-proxy/（API 自訂網域的轉發 Worker）的 `node --test`。
+# 跟 PHPUnit 分開成獨立的 job，Worker 測試失敗不會讓 PHPUnit 的檢查變紅，反之亦然。
+# 每次都跑、不依改動路徑篩選：這個 workflow 沒有路徑篩選，要只在 cloudflare/ 改動時才跑，
+# 得另外加一個判斷改動的 job，它本身就要開一台 runner，花的時間跟直接跑測試差不多
+# （測試不用安裝套件，幾秒跑完）。
 
 on:
   push:
@@ -139,3 +145,23 @@ jobs:
           DB_DATABASE: my_dev_grid
           DB_USERNAME: my_dev_grid_app
           DB_PASSWORD: testing
+
+  api-proxy:
+    name: api-proxy Worker (node --test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # 版本跟 my-dev-grid-front 的 CI 一致；測試只用 Node 內建的 node:test，不用 npm install
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Run Worker tests
+        working-directory: cloudflare/api-proxy
+        run: node --test

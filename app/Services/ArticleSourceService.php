@@ -38,6 +38,9 @@ use Illuminate\Validation\ValidationException;
  * - `conflict`：不同，而且站上的標題、日期或內文在上次匯入之後改過（見 `importedContentHash()`）。
  *   這一項另外附上 `site_version`（站上目前這三個欄位的雜湊）；要覆蓋時請求要原樣帶回，
  *   列出清單之後站上又改過就對不上，不會蓋掉看清單時還沒看到的修改。
+ *   `changed`、`conflict` 的項目另外附上這次匯入會改什麼：`change_reason`（哪些 front matter 欄位、內文有沒有變）與
+ *   `paragraph_summary`（段落的新增、移除、變動、只有 ID 變動的數量，與變動段落的標題），不含內文，算法見 `ArticleChangeSummary`。
+ *   用的是已經下載解析的新版跟站上現有的資料，不另外打 GitHub。其他狀態兩者都是 null。
  * - `site_deleted`：對應的文章在站上已經軟刪除；不會再匯入，也不會讓它復活。
  * - `removed`：站上有連結，但這個版本的 repo 裡已經沒有選擇匯入、slug 相同的檔案。
  * - `invalid`：選擇了匯入但不能匯入（原因見 `ArticleSourceParser::INVALID_REASONS`）。
@@ -87,7 +90,7 @@ final class ArticleSourceService
     private const CACHE_PREFIX = 'article-sources:';
 
     /** 解析規則改了就加一，舊的解析結果快取自然失效。 */
-    private const PARSER_VERSION = 3;
+    private const PARSER_VERSION = 4;
 
     private const SHA_PATTERN = '/^[0-9a-f]{40}$/';
 
@@ -97,6 +100,7 @@ final class ArticleSourceService
         private readonly ArticleAboutLinker $aboutLinker,
         private readonly ArticleUnitSync $unitSync,
         private readonly ArticleCitationLinker $citationLinker,
+        private readonly ArticleChangeSummary $changeSummary,
     ) {}
 
     /**
@@ -112,11 +116,17 @@ final class ArticleSourceService
         $files = $this->files($config, $commit['sha'], $commit['tree']);
         $rows = $this->sourceRows($config['repo']);
 
+        $entries = $this->classify($files, $rows);
+        $changes = $this->changeSummary->summaries(array_values(array_map(
+            fn (array $entry) => ['row' => $entry['row'], 'title' => $entry['title'], 'digest' => $entry['digest'] ?? null],
+            array_filter($entries, fn (array $entry) => in_array($entry['status'], [self::STATUS_CHANGED, self::STATUS_CONFLICT], true)),
+        )));
+
         return [
             'repo' => $config['repo'],
             'commit_sha' => $commit['sha'],
             'fetched_at' => date('Y-m-d H:i:s', $fetchedAt),
-            'items' => array_map($this->present(...), $this->classify($files, $rows)),
+            'items' => array_map(fn (array $entry) => $this->present($entry, $changes[$entry['row']?->id] ?? null), $entries),
         ];
     }
 
@@ -411,7 +421,9 @@ final class ArticleSourceService
     /**
      * 一份檔案的解析摘要，依 blob SHA 快取：同一個 blob 的內容永遠相同。只存清單需要的欄位，不存內文。
      *
-     * @return array{import: bool, key?: string|null, title?: string|null, invalid?: string|null, invalid_detail?: string|null, warnings?: list<array<string, mixed>>}
+     * `digest` 是新版跟站上比差異用的摘要（`ArticleChangeSummary::digest()`）：雜湊與標題，不含內文。
+     *
+     * @return array{import: bool, key?: string|null, title?: string|null, invalid?: string|null, invalid_detail?: string|null, warnings?: list<array<string, mixed>>, digest?: array<string, mixed>|null}
      */
     private function summarize(array $config, string $commitSha, string $path, string $sha): array
     {
@@ -428,6 +440,7 @@ final class ArticleSourceService
                 'invalid' => $article['invalid'],
                 'invalid_detail' => $article['invalid_detail'],
                 'warnings' => $article['invalid'] === null ? $this->warnings($article) : [],
+                'digest' => $article['invalid'] === null ? $this->changeSummary->digest($article) : null,
             ];
         });
     }
@@ -528,9 +541,10 @@ final class ArticleSourceService
 
     /**
      * @param  array<string, mixed>  $entry
+     * @param  array{reason: array<string, mixed>, paragraphs: array<string, mixed>|null}|null  $change  `changed`、`conflict` 才有
      * @return array<string, mixed>
      */
-    private function present(array $entry): array
+    private function present(array $entry, ?array $change = null): array
     {
         $row = $entry['row'];
 
@@ -546,6 +560,8 @@ final class ArticleSourceService
             'reason' => $entry['invalid'],
             'reason_message' => $entry['invalid'] === null ? null : self::reasonMessage($entry),
             'warnings' => $entry['warnings'],
+            'change_reason' => $change['reason'] ?? null,
+            'paragraph_summary' => $change['paragraphs'] ?? null,
         ];
     }
 
@@ -744,7 +760,7 @@ final class ArticleSourceService
      * `2026-09-22 00:00:00`，SQLite 照原樣存。不統一的話，同一個日期寫入時跟讀回來時算出不同的雜湊。
      * 解析不了的值（只可能是 SQLite 裡手動寫進去的）照原字串算。
      */
-    private static function normalizedDate(mixed $value): ?string
+    public static function normalizedDate(mixed $value): ?string
     {
         if ($value === null || $value === '') {
             return $value;

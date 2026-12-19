@@ -174,9 +174,14 @@ class ApiDocsTest extends TestCase
         $listing = $paths['/article-sources']['get']['responses'];
         $item = $listing['200']['content']['application/json']['schema']['properties']['items']['items'];
         $this->assertSame(
-            ['key', 'path', 'blob_sha', 'title', 'status', 'site_version', 'documentation_id', 'published', 'reason', 'reason_message', 'warnings'],
+            ['key', 'path', 'blob_sha', 'title', 'status', 'site_version', 'documentation_id', 'published', 'reason', 'reason_message', 'warnings', 'change_reason', 'paragraph_summary'],
             array_keys($item['properties'])
         );
+        // 兩個欄位都可以是 null；有值時是物件，欄位固定
+        foreach (['change_reason' => ['front_matter_fields', 'body_changed'], 'paragraph_summary' => ['changed', 'added', 'removed', 'id_only_changed', 'changed_titles']] as $field => $keys) {
+            $this->assertEqualsCanonicalizing(['object', 'null'], $item['properties'][$field]['type'], $field);
+            $this->assertSame($keys, array_keys($item['properties'][$field]['properties']), $field);
+        }
         $this->assertArrayHasKey('502', $listing);
         $this->assertArrayHasKey('503', $listing);
 

@@ -98,6 +98,8 @@ printf '%s' '...'        | gcloud secrets create LINE_CLIENT_SECRET   --data-fil
 printf '%s' 'github_pat_...' | gcloud secrets create GITHUB_ARTICLES_TOKEN --data-file=-
 ```
 
+API 自訂網域那層轉發（Cloudflare Worker）跟後端共用的密鑰 `API_PROXY_SECRET` 也已經接進 workflow（只給服務），建立方式與順序見第 11 步第 (1) 點。**從頭建環境時也要先建它**，否則第 8 步的部署會失敗。
+
 第 5 步把 `secretAccessor` 綁在專案層級，執行用 service account 讀得到專案裡所有的機密，新增機密不用另外授權。workflow 的 `secrets` 區塊列出的機密都要先建好、至少有一個版本，否則新 revision 起不來、部署失敗（流量留在原本的 revision）。
 
 另外 5 個（`GOOGLE_CLIENT_ID`、`GOOGLE_REDIRECT_URI`、`LINE_CLIENT_ID`、`LINE_REDIRECT_URI`、`SANCTUM_STATEFUL_DOMAINS`）不是敏感值，和第 7 步的 `DB_DATABASE`／`DB_USERNAME` 一樣設成一般的 repository **variables** 就好，不用放進 Secret Manager。這 7 個都已經寫進 `.github/workflows/deploy-cloud-run.yml` 的 `env_vars`／`secrets` 區塊，但要等你實際建好對應的機密和變數（第 4、7 步）才會生效——真正的值得先在 Google Cloud Console／LINE Developers 建立 OAuth 應用程式才拿得到，這只有你能做。**`--allow-unauthenticated` 跟這件事無關**（見第 8 步的更正）：它是 IAM 層級的公開存取開關，和這次登入功能在應用程式層加上的 Sanctum session 驗證是兩回事。
@@ -180,12 +182,12 @@ Repo → Settings → Secrets and variables → Actions → **Variables** 分頁
 | `CLOUD_SQL_CONNECTION_NAME` | `PROJECT_ID:asia-east1:my-dev-grid-db` |
 | `DB_DATABASE` | `my_dev_grid` |
 | `DB_USERNAME` | `my_dev_grid_app` |
-| `SANCTUM_STATEFUL_DOMAINS` | 同源 session 登入（`/auth/*`，原本給已移除的 Triple 後台用）的正式環境主機（例如 `my-dev-grid-api-xxxxx.a.run.app`，或之後接自訂網域就換成那個） |
+| `SANCTUM_STATEFUL_DOMAINS` | API 自己的主機，只寫主機、不帶 `https://`（例如 `my-dev-grid-api-xxxxx.a.run.app`；用了自訂網域就換成自訂網域的主機，見第 11 步）。**不可設成前端網域**（`jerrylib.com`）：Sanctum 會把前端的 `/api/*` 請求當成同源而要求 CSRF token，寫入全部回 419 |
 | `GOOGLE_CLIENT_ID` | 你在 Google Cloud Console 建立的 Google OAuth 應用程式提供 |
 | `GOOGLE_REDIRECT_URI` | 例如 `https://your-service-url/auth/google/callback` |
 | `LINE_CLIENT_ID` | 你在 LINE Developers 建立的 LINE Login channel 提供 |
 | `LINE_REDIRECT_URI` | 例如 `https://your-service-url/auth/line/callback` |
-| `APP_URL` | 這個 Cloud Run 服務自己的網址，第 8 步第一次部署後才查得到 |
+| `APP_URL` | 瀏覽器實際連的 API 網址：沒用自訂網域就是這個 Cloud Run 服務自己的網址（第 8 步第一次部署後才查得到），用了自訂網域就是自訂網域（見第 11 步）。只寫 scheme 與主機 |
 | `FRONTEND_URL` | 前端網址 `https://jerrylib.com`。CORS 只放行它，OAuth 登入完成也導回它；沒設會退回 `http://localhost:5173`，正式前端的請求全部被擋 |
 | `CLOUD_RUN_MIGRATE_JOB` | `my-dev-grid-migrate`（可不設，但建議設——見第 8 步） |
 | `CLOUD_RUN_SYNC_JOB` | `my-dev-grid-github-sync`（可不設，但不設就不會每天同步 GitHub——見第 10 步） |
@@ -277,6 +279,106 @@ gcloud run jobs executions list --job="$SYNC_JOB" --region="$REGION" --limit=3
 - **Cloud Scheduler**：每個帳單帳戶有 3 個免費排程，這裡只用 1 個。
 - **Cloud Run Job**：每次跑不到一分鐘，一個月約 30 次，遠低於每月 24 萬 vCPU 秒的免費額度。
 - **GitHub API**：每次呼叫約 17 次，不收費。
+
+## 11. API 自訂網域（Cloudflare Worker）
+
+讓瀏覽器改連 `https://api.jerrylib.com`，由 Cloudflare Worker（原始碼與部署步驟在 `cloudflare/api-proxy/README.md`）把請求原樣轉給 Cloud Run 的 `*.run.app` 網址。後端不搬家、`run.app` 網址照樣能用，切換只是換前後端設定的網址。
+
+照下面的順序做，每一步完成前不要做下一步：
+
+### (1) 產生密鑰、放進 Secret Manager
+
+```bash
+openssl rand -hex 32   # 產生密鑰；先存進密碼管理器，第 (3) 步的 Worker 要設同一個值
+
+# 用 printf '%s'，不要用 echo：值的結尾多一個換行，後端跟 Worker 的密鑰就對不上
+printf '%s' '<API_PROXY_SECRET>' | gcloud secrets create API_PROXY_SECRET --data-file=-
+
+# 第 5 步已經在專案層級給了執行用 service account secretAccessor，就不用這行；
+# 沒有的話只對這一個機密授權
+gcloud secrets add-iam-policy-binding API_PROXY_SECRET \
+  --member="serviceAccount:my-dev-grid-run@PROJECT_ID.iam.gserviceaccount.com" \
+  --role="roles/secretmanager.secretAccessor"
+```
+
+密鑰至少 32 字元（`openssl rand -hex 32` 是 64 字元）；比 32 短，後端會當成沒設（長度檢查在 `AppServiceProvider::proxiedClientIp`，常數 `PROXY_SECRET_MIN_LENGTH`；設定在 `config/services.php` 的 `api_proxy`）。
+
+後端程式本身沒設這個值也能跑（只是不信任轉發層帶來的用戶端 IP 標頭），但部署流程（`deploy-cloud-run.yml` 的 `secrets` 區塊）已經列了它，所以**部署前它必須已存在於 Secret Manager**。
+
+### (2) 部署後端
+
+workflow 的 `secrets` 區塊已經列了 `API_PROXY_SECRET`，所以**第 (1) 步一定要先做**：機密不存在或讀不到，新 revision 起不來，部署失敗（流量留在原本的 revision）。合併含這個設定的版本，照 `docs/release.md` 上線、部署。
+
+部署完、Worker 還沒上線時，後端行為不變：沒有請求帶密鑰，限流與日誌的用戶端 IP 照舊取 `X-Forwarded-For` 最右邊（`AppServiceProvider::clientIp()`）。
+
+### (3) 部署 Worker、綁自訂網域
+
+照 `cloudflare/api-proxy/README.md`「部署」：`ORIGIN_URL` 設成 Cloud Run 服務網址，`PROXY_SECRET` 設成第 (1) 步的同一個值，`wrangler deploy` 會一起建立 `api.jerrylib.com` 的自訂網域與 DNS 紀錄。確認 `curl -i https://api.jerrylib.com/up` 回 200。
+
+這時前端和 OAuth 都還在用 `run.app`，使用者感覺不到差別。
+
+### (4) Google／LINE 後台新增新的回呼網址
+
+兩邊都要新增**兩種**回呼，舊的 `run.app` 回呼先保留（回滾要用）。Google 存檔時若提示網域未授權，先到 OAuth 同意畫面的「已授權網域」加上 `jerrylib.com`，再回來存回呼網址：
+
+| 平台 | 新增的回呼網址 | 哪個程式用 |
+|---|---|---|
+| Google | `https://api.jerrylib.com/auth/google/callback` | session 模式（`SocialAuthController`，網址取自 `GOOGLE_REDIRECT_URI`） |
+| Google | `https://api.jerrylib.com/auth/token/google/callback` | token 模式（`TokenSocialAuthController`，前端用的這個，網址由 `APP_URL` 產生） |
+| LINE | `https://api.jerrylib.com/auth/line/callback` | session 模式（`LINE_REDIRECT_URI`） |
+| LINE | `https://api.jerrylib.com/auth/token/line/callback` | token 模式（由 `APP_URL` 產生） |
+
+### (5) 切換
+
+**切換前先做一步：把含 `api.jerrylib.com` 的前端 CSP 上線到正式站**（前端 `public/_headers` 的 `connect-src` 同時列著新舊兩個 API 網址，見 `my-dev-grid-front` 的 `docs/conventions/security.md`；前端 repo 的 `main` 部署後才算上線）。上線後打開正式站的回應標頭，確認 `Content-Security-Policy` 的 `connect-src` 真的已有 `https://api.jerrylib.com`，沒有就不要往下做：少了它，切換後瀏覽器會擋掉所有 API 請求。
+
+後端與前端要**接著做完**：兩邊網址不一致的這段時間，Google／LINE 登入會失敗（導向時的 state 存在瀏覽器出發時連的主機的 session，回呼落到另一個主機就讀不到，回前端 `auth_error=state_expired`）。讀取資料不受影響。選人少的時間做。
+
+後端：改第 7 步的 repository variables，再手動跑一次 workflow（Actions 分頁 → "Deploy to Cloud Run" → Run workflow，分支選 `main`）：
+
+| Variable | 改成 | 要不要改、為什麼 |
+|---|---|---|
+| `APP_URL` | `https://api.jerrylib.com` | **要改。** 正式環境產生的網址一律用 `APP_URL` 的主機（`AppServiceProvider` 的 `URL::useOrigin`），前端用的 token 模式回呼網址是 `route()` 產生的，不改的話 Google／LINE 會把瀏覽器導回 `run.app`。只寫 scheme 和主機：**不要寫 `:443`**（回呼網址會多出 `:443`，跟後台登記的對不上），也不要帶結尾的 `/` 或路徑。 |
+| `GOOGLE_REDIRECT_URI` | `https://api.jerrylib.com/auth/google/callback` | **要改。** session 模式的回呼直接讀這個值（`config/services.php` 的 `google.redirect`），不經過 `APP_URL`。 |
+| `LINE_REDIRECT_URI` | `https://api.jerrylib.com/auth/line/callback` | **要改。** 同上（`line.redirect`）。 |
+| `SANCTUM_STATEFUL_DOMAINS` | `api.jerrylib.com`（只寫主機，不帶 `https://`） | **要改，跟 `APP_URL` 保持同一個主機。** 這個值只影響 `/api/*`：`Referer`／`Origin` 的主機在名單裡的請求，Sanctum 會加上 session、CSRF 檢查與 cookie 加密（`bootstrap/app.php` 的 `statefulApi()`）。名單放的是「API 主機自己提供的頁面」，也就是同源 session 登入的消費端；那個消費端（內嵌後台）已經移除，目前沒有頁面會用到，所以不改也不會壞任何東西，改了是讓設定跟實際主機一致。`/auth/*` 是 web 路由，本來就有 session，不看這個值。**不能**寫成 `jerrylib.com`：Sanctum 用 `<值>/*` 比對，`jerrylib.com` 會比對到前端本身，前端的 `/api/*` 請求就會被要求 CSRF token，寫入全部回 419。 |
+| `FRONTEND_URL` | 不改（維持 `https://jerrylib.com`） | 前端網址沒變。它決定 CORS 放行的來源（`config/cors.php`）、refresh 相關端點檢查的 `Origin`（`EnsureFrontendOrigin`）、登入完成導回哪裡（`TokenSocialAuthController`），都跟 API 的網址無關。 |
+
+`API_PROXY_SECRET` 不是 repository variable，第 (1) 步放在 Secret Manager，這裡不用動。
+
+前端：在 Cloudflare 把前端的建置變數 `VITE_API_BASE_URL` 改成 `https://api.jerrylib.com/api`，重新建置部署。
+
+切換後所有人要重新登入一次：refresh token cookie 帶 `__Host-` 前綴、只屬於發它的主機（`app/Http/RefreshTokenCookie.php`），`run.app` 上的那顆不會送到 `api.jerrylib.com`。
+
+### (6) 驗證
+
+```bash
+curl -i https://api.jerrylib.com/up             # 200，回應有 X-Request-Id
+curl -s -o /dev/null -w '%{http_code}\n' https://api.jerrylib.com/api/scopes   # 200
+
+# 回呼網址要是新網域、沒有 :443
+curl -sI https://api.jerrylib.com/auth/token/google/redirect | grep -i '^location:'
+# 預期 redirect_uri=https%3A%2F%2Fapi.jerrylib.com%2Fauth%2Ftoken%2Fgoogle%2Fcallback
+```
+
+- 瀏覽器開前端：資料載得出來，開發者工具沒有 CSP 或 CORS 錯誤；Network 分頁裡 API 請求打的是 `api.jerrylib.com`。
+- Google、LINE 各登入一次，登入後重新整理頁面仍是登入狀態（refresh cookie 在新網域上有效）。
+- Cloud Logging 裡這些請求記到的用戶端 IP 是自己的 IP，不是 Cloudflare 的（代表後端與 Worker 的密鑰一致）。是 Cloudflare 的 IP 的話，兩邊的密鑰不一致，所有走 Worker 的訪客會共用同一個限流額度，回第 (1)、(3) 步對一次值。
+
+### (7) 回滾
+
+**第 (5) 步改之前，先記下 4 個 repository variables（`APP_URL`、`GOOGLE_REDIRECT_URI`、`LINE_REDIRECT_URI`、`SANCTUM_STATEFUL_DOMAINS`）原本的值**，改掉之後就查不到了。
+
+回滾時把這 4 個 repository variables 改回記下的舊值（`run.app` 的值），再手動跑一次 workflow；前端的 `VITE_API_BASE_URL` 改回 `run.app` 的網址、重新建置。舊回呼網址和 CSP 的舊網址都還在，不用另外處理。使用者要再重新登入一次。
+
+急的時候可以先把流量切回切換前的 revision（環境變數跟著 revision 走，指令見 `docs/zero-downtime-migrations.md` §6.1），但 repository variables 一樣要改回去，不然下一次部署又會套用新網址。切回舊 revision 時，前端的 `VITE_API_BASE_URL` 也要一起改回 `run.app` 的網址並重新建置部署：前端已經打包的是 `api.jerrylib.com`，只退後端的話，前端打到的網址與回呼不一致，登入會失敗。Worker 不用動，`run.app` 本來就能直接連；要讓 `api.jerrylib.com` 不再接流量，見 `cloudflare/api-proxy/README.md`「退回」。
+
+### (8) 穩定後收尾
+
+確定不會再回滾（例如一週沒有問題）之後才做，做完就不能用第 (7) 步回滾了：
+
+- Google／LINE 後台各刪掉 `run.app` 的兩個回呼網址（session 模式與 token 模式各一個）。
+- 前端 `public/_headers` 的 CSP `connect-src` 拿掉 `run.app` 的網址（部署設定檔，照前端 repo 的規則合併前先問）。
 
 ## 注意事項 / 之後要重新檢視的東西
 
