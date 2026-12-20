@@ -25,6 +25,32 @@
 - README 兩張 ER 圖（`docs/readme/er_model_*.svg`）不畫資料表與欄位：概念圖畫基礎類別與基礎述詞，機制圖畫類別階層、述詞三元組與兩種邊。只有這些改變時（新增或刪除基礎類別、基礎述詞，或改變述詞、邊的組成方式），同一個 PR 一起改圖，子類與子述詞的表格也一起改；當下改不了，就開 issue 寫明圖上哪裡要改。只加欄位或資料表不用改圖。
 - 想看這一支 migration 前後的結構差異（資料表、欄位、索引、外鍵），在本機跑 `scripts/migration-schema-diff.sh <migration>`，用法與限制見 [`docs/zero-downtime-migrations.md`](../zero-downtime-migrations.md) §5.5。
 
+## 改寫正式環境既有資料的 migration
+
+上面「寫 migration」管每一支資料修正 migration 都要有的做法；這一節是**會改寫或刪除正式環境既有的列**的 migration 多加的四條。只改結構、不碰既有列的不用看。這類 migration 寫的時候看到的資料，跟上線那天資料庫裡的資料不一定一樣（後台改過、同步改過、中間又有別的 migration），所以每一步都要驗證，不能靠「應該是這樣」。
+
+- **條件式寫入，並核對筆數**：`UPDATE`／`DELETE` 的 `WHERE` 除了挑出列，還要把預期的舊值一起寫進去（舊的述詞、舊的欄位值；那一列不該被人改過的話，加 `manually_set_at` 仍是 null），舊值對不上的列就不動。寫完拿回傳的筆數跟預期比，不一樣就丟例外，讓 transaction 整個回滾，不要只記一筆 log 就繼續。
+
+  ```php
+  $affected = DB::table('technique_implementation')
+      ->where('id', $row->id)
+      ->where('relation_id', $oldRelationId)  // 舊值還是預期的那個
+      ->whereNull('manually_set_at')          // 沒被後台指定過
+      ->update(['relation_id' => $newRelationId]);
+
+  if ($affected !== 1) {
+      throw new RuntimeException("預期改 1 列，實際 {$affected} 列");
+  }
+  ```
+
+  全新的資料庫或測試環境本來就沒有這些資料，照上面的規則先整批跳過；「資料庫有資料、但對不上預期」才是要丟例外的情況，不要跟「沒有資料」混成同一種跳過。
+- **上線前唯讀預檢**：合併進 `main`（上線）之前，用只讀的查詢（`SELECT`）對正式環境資料列出 migration 會動到的每一列（id、舊值、`manually_set_at`、是否已停用），跟預期的筆數與內容逐列對過。對到 0 筆、或比預期多，都**停止上線**，回頭改 migration 或預期，不要在 log 留一筆 warning 就放行。列出的列是正式資料，記進內部上線紀錄，PR 說明只寫已確認筆數吻合，不貼列的內容。
+- **回滾依據是實際改過的列**：`up()` 實際改了哪幾列、原值是什麼，要記下來：id 與原值存進備份表，或寫進 log 的 JSON，`down()` 照那份記錄還原。不要用「所有 `manually_set_at` 等於某個固定時間」這類共用記號去反推改過哪些列：同一個時間值可能也出現在別支 migration、或原本就有那個值的列上，還原時會連不相干的列一起改。「寫 migration」裡憑記號還原的例外，只適用舊值固定、改的列又很少的情況；`up()` 是依條件篩選、改了哪幾列要看資料才知道的，照這一條記 id 與原值。
+- **選列要把大小寫、版本、別名、改用鏈算進去**：同一個技術或述詞在資料裡可能有不同大小寫、分版本的另一筆（正式名含版本）、已被合併成別名的舊名、已停用而改用另一筆的情況。用小寫字串完全相等去比，會漏列，也會選到已經停用的那一筆。判斷「這個名稱指的是哪一筆」用現有的邏輯，不要自己寫一份比對：
+  - 述詞：`Relation::resolveByName()`，沿「改用」往下找到仍在使用的那一條。
+  - 技術：名稱比對的鍵是 `NomenResolver::normalize()`，別名在 `res_labels`（`TechniqueMerger` 合併時把舊正式名寫成隱藏別名）；停用的技術沿 `Technique::replacementPath()`／`inUse()` 找到仍在使用的那一筆。
+  - migration 本身不引用 `App\Models`（見上面「寫 migration」），所以不是在 migration 裡呼叫這些方法：預檢時用它們（例如在 `php artisan tinker`）找出會選到的列，migration 裡用 `DB::table()` 把同樣的條件寫出來（`res_labels.normalized`、`deprecated_at`、`replaced_by_id`），再用預檢的結果核對兩邊選到同一批列。
+
 ## 寫 seeder
 
 - 要能重跑：跑兩次不能多出資料、不能蓋掉後台改過的內容、不能把後台刪掉的建回來。可以在後台編輯的資料，用 `withTrashed()->firstOrCreate(['name' => …], …)`（`ScopeSeeder`、`RelationSeeder`）；內容完全由 fixture 決定的，用 `updateOrCreate`（`ArticleSeeder`，所以不能在部署時跑）。由 `SeederIdempotencyTest`、`ReferenceDataSeederTest` 守住。

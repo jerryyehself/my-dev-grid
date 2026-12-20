@@ -485,6 +485,7 @@ gcloud run services update-traffic my-dev-grid-api --region=asia-east1 --to-revi
   ```
 
   〔引用〕「On-demand backups are backups that can be created at any time. These are useful if you are about to perform a risky operation on your database」「You can create on-demand backups for any instance, whether the instance has automatic backups enabled or not.」（[Cloud SQL for PostgreSQL: About backups](https://cloud.google.com/sql/docs/postgres/backup-recovery/backups)）
+- 改寫既有資料的 migration（條件式寫入、上線前唯讀預檢、依實際改過的列回滾）的寫法，見 [`conventions/data.md`](conventions/data.md)「改寫正式環境既有資料的 migration」。
 
 ---
 
