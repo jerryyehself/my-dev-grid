@@ -26,7 +26,7 @@
 - **取消 workflow 不會停掉主機上的部署**：SSM 指令送出後就在主機上跑完；部署用的 IAM 使用者刻意沒有 `ssm:CancelCommand` 權限。
 - **`build --pull` 每次都會向 Docker Hub 查基底映像檔**：Docker Hub 暫時拒絕（例如 429 Too Many Requests）時建置失敗、舊容器不動，過一陣子重跑就好。
 - **這套 workflow 部署不了比它更早的 commit**：腳本取自要部署的 commit，沒有 `deploy/lightsail/deploy.sh` 的 commit 會被拒絕。
-- **每天同步 GitHub（`php artisan github:sync-repos`）不在這個 workflow 裡**：Cloud Run 時期由 Cloud Scheduler 觸發，Lightsail 上要不要用 cron／Laravel 排程，另外決定。
+- **每天同步 GitHub（`php artisan github:sync-repos`）不在這個 workflow 裡**：Cloud Run 時期由 Cloud Scheduler 觸發；Lightsail 上由主機 `ubuntu` 使用者的 crontab 每天跑一次 `cd /opt/mdg && docker compose run --rm app php artisan github:sync-repos`，用的是當下 compose 建好的 app 映像，所以部署後自動跟著新版。
 
 ## 2. 主機上的前提
 
