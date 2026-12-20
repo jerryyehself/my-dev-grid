@@ -156,21 +156,22 @@ Lightsail 主機不是 EC2 執行個體，要用「hybrid activation」註冊成
 
 GitHub repo → **Settings** → **Secrets and variables** → **Actions**。
 
-**Secrets** 分頁 → **New repository secret**，新增兩個：
+**Secrets** 分頁 → **New repository secret**，新增三個：
 
 | 名稱 | 值 |
 | --- | --- |
+| `SSM_INSTANCE_ID` | §3.3 第 3 步複製的 `mi-` ID |
 | `AWS_ACCESS_KEY_ID` | §3.4 第 8 步的 Access key ID |
 | `AWS_SECRET_ACCESS_KEY` | §3.4 第 8 步的 Secret access key |
 
-**Variables** 分頁 → **New repository variable**，新增兩個：
+**Variables** 分頁 → **New repository variable**，新增一個：
 
 | 名稱 | 值 |
 | --- | --- |
 | `AWS_REGION` | `ap-southeast-2` |
-| `SSM_INSTANCE_ID` | §3.3 第 3 步複製的 `mi-` ID |
 
-- `SSM_INSTANCE_ID` 設好之前，workflow 的 job 會直接跳過（顯示 skipped，不是失敗）。secrets 不能拿來在 job 的 `if` 判斷，所以 `SSM_INSTANCE_ID` 設了、其他三個還缺時，第一步「Check configuration」會失敗並列出缺哪個。建議先設兩個 secrets 與 `AWS_REGION`，最後才設 `SSM_INSTANCE_ID`。
+- 受管節點 ID 放 secret、不放 variable：Actions 日誌是公開的，variable 的值會在每個步驟開頭原文印出，只有 secret 會被自動遮蔽。
+- `AWS_REGION` 設好之前，workflow 的 job 會直接跳過（顯示 skipped，不是失敗）。secrets 不能拿來在 job 的 `if` 判斷，所以 `AWS_REGION` 設了、三個 secrets 還缺時，第一步「Check configuration」會失敗並列出缺哪個。建議先設三個 secrets，最後才設 `AWS_REGION`。
 - 原本 Cloud Run 用的 `GCP_*`、`CLOUD_RUN_*` 等變數已經沒有 workflow 讀，要刪可以刪。
 
 ### 3.6 第一次執行

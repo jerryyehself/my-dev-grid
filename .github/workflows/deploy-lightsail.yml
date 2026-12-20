@@ -17,16 +17,18 @@ name: Deploy to Lightsail
 #
 # 需要的設定（Settings > Secrets and variables > Actions）：
 #   variables：
-#     SSM_INSTANCE_ID        主機註冊成 SSM 受管節點後拿到的 ID（mi- 開頭）
 #     AWS_REGION             SSM 受管節點所在的區域（ap-southeast-2）
 #   secrets：
+#     SSM_INSTANCE_ID        主機註冊成 SSM 受管節點後拿到的 ID（mi- 開頭）
 #     AWS_ACCESS_KEY_ID      部署用 IAM 使用者的 access key
 #     AWS_SECRET_ACCESS_KEY
-# SSM_INSTANCE_ID 沒設之前，job 層級的 `if` 會直接跳過（不是紅色失敗）。secrets 不能
-# 放進 `if` 判斷，所以 SSM_INSTANCE_ID 設了、其他三個還沒設時，第一步會明確失敗。
+# 受管節點 ID 放 secret 而不是 variable：步驟的 env 會在日誌開頭原文印出，只有 secrets
+# 會被自動遮蔽，在步驟裡才 ::add-mask:: 已經太晚。
+# AWS_REGION 沒設之前，job 層級的 `if` 會直接跳過（不是紅色失敗）。secrets 不能放進
+# `if` 判斷，所以 AWS_REGION 設了、三個 secrets 還缺時，第一步會明確失敗。
 # 應用程式的環境變數與密鑰放在主機的 env 檔，不經過 GitHub。
 #
-# 這個 repo 是公開的，Actions 日誌任何人都看得到：受管節點 ID 一開始就遮蔽，
+# 這個 repo 是公開的，Actions 日誌任何人都看得到：受管節點 ID 放在 secret 裡自動遮蔽，
 # AWS 帳號 ID 由 configure-aws-credentials 遮蔽，不印 SSM 的 command ID；
 # migration 失敗訊息與 app 日誌只留在主機上（見 deploy.sh 開頭）。
 
@@ -78,7 +80,7 @@ jobs:
     timeout-minutes: 45
     # 只部署 main（CLAUDE.md「分支策略」）：push 已經限定 main，但手動執行可以選任何
     # 分支，所以在這裡再擋一次。
-    if: github.ref == 'refs/heads/main' && vars.SSM_INSTANCE_ID != ''
+    if: github.ref == 'refs/heads/main' && vars.AWS_REGION != ''
     # 不 checkout、不呼叫 GitHub API，GITHUB_TOKEN 不需要任何權限。
     permissions: {}
 
@@ -86,18 +88,16 @@ jobs:
       # secrets 只檢查有沒有設，不印出任何內容。
       - name: Check configuration
         env:
-          INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
-          REGION: ${{ vars.AWS_REGION }}
+          HAS_INSTANCE_ID: ${{ secrets.SSM_INSTANCE_ID != '' }}
           HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
           HAS_SECRET_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
         run: |
-          echo "::add-mask::$INSTANCE_ID"
           missing=()
-          [ -n "$REGION" ] || missing+=("variable AWS_REGION")
+          [ "$HAS_INSTANCE_ID" = true ] || missing+=("secret SSM_INSTANCE_ID")
           [ "$HAS_KEY_ID" = true ] || missing+=("secret AWS_ACCESS_KEY_ID")
           [ "$HAS_SECRET_KEY" = true ] || missing+=("secret AWS_SECRET_ACCESS_KEY")
           if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::error::SSM_INSTANCE_ID 已設定，但還缺：${missing[*]}（設定方式見 docs/deployment-lightsail.md）"
+            echo "::error::AWS_REGION 已設定，但還缺：${missing[*]}（設定方式見 docs/deployment-lightsail.md）"
             exit 1
           fi
 
@@ -139,7 +139,7 @@ jobs:
         id: send
         env:
           SHA: ${{ steps.target.outputs.sha }}
-          INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
+          INSTANCE_ID: ${{ secrets.SSM_INSTANCE_ID }}
         run: |
           params="$(jq -n --arg sha "$SHA" '{
             commands: [
@@ -179,7 +179,7 @@ jobs:
       - name: Wait for deploy result
         env:
           COMMAND_ID: ${{ steps.send.outputs.command_id }}
-          INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
+          INSTANCE_ID: ${{ secrets.SSM_INSTANCE_ID }}
         run: |
           err="$(mktemp)"
           errors=0
