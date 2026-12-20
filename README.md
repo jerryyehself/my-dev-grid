@@ -146,9 +146,9 @@ php artisan test                        # 全套測試
 
 ## 部署
 
-Cloud Run ＋ Cloud SQL Postgres，`--min-instances=0` 可以縮到零。設計與實際設定見 [`docs/deployment-gcp.md`](docs/deployment-gcp.md)、[`docs/infrastructure-concepts.md`](docs/infrastructure-concepts.md)，workflow 在 `.github/workflows/deploy-cloud-run.yml`。
+一台 Amazon Lightsail 主機，用 docker compose 跑 app（這個 repo 的 `Dockerfile`）、PostgreSQL 與 Caddy。部署由 GitHub Actions 透過 AWS Systems Manager Run Command 叫主機執行 `deploy/lightsail/deploy.sh`，主機不開放外部 SSH。設定、退版與 AWS 端的一次性步驟見 [`docs/deployment-lightsail.md`](docs/deployment-lightsail.md)，workflow 在 `.github/workflows/deploy-lightsail.yml`。原本的 Cloud Run 部署已停用，紀錄在 [`docs/deployment-gcp.md`](docs/deployment-gcp.md)。
 
-已經部署在正式環境（服務 `my-dev-grid-api`，區域 `asia-east1`）。平常的 PR 合進整合分支 `develop`，不會部署；每週上線時合進 `main` 才部署（流程見 [`docs/release.md`](docs/release.md)）。push 到 `main` 會觸發 workflow，依序做這幾件事：建置並推送映像檔、用 Cloud Run Job 跑 `php artisan migrate --force`、部署新版（先不接流量，對新版的專用網址自動檢查，通過才切流量）、更新每天同步 GitHub 的 Job。同一時間只跑一個部署，後到的排隊（`concurrency`）。
+平常的 PR 合進整合分支 `develop`，不會部署；每週上線時合進 `main` 才部署（流程見 [`docs/release.md`](docs/release.md)）。push 到 `main` 會觸發 workflow，主機依序做這幾件事：切到這次的 commit、建置映像檔、跑 `php artisan migrate --force` 與預設資料 seeder、換上新的 app 容器（會斷線幾秒）、確認 `/up` 回 200。同一時間只跑一個部署，後到的排隊（`concurrency`）。
 
 因為 migration 跑完到新版上線之間，舊版程式還在接流量，資料庫結構變更要照 `CLAUDE.md`「資料庫結構變更的順序」分次上線。改名、刪欄位、改型別、加 NOT NULL 的分次步驟，以及 PostgreSQL 鎖、`lock_timeout`、建索引、回滾的細節，見 [`docs/zero-downtime-migrations.md`](docs/zero-downtime-migrations.md)。
 

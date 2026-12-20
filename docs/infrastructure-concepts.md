@@ -1,5 +1,7 @@
 # 基礎架構決策紀錄（跨雲端平台參考用）
 
+> **註**：2026-12 起正式環境改成單台 Amazon Lightsail 主機＋docker compose（`docs/deployment-lightsail.md`），下面表格是 GCP 時期的選型紀錄。
+
 `docs/deployment-gcp.md` 記的是「在 GCP 上具體怎麼做」（`gcloud` 指令、資源名稱）。
 這份文件記的是**上一層的概念**——每個服務解決的是什麼問題、為什麼選這種形狀、
 換到別的 GCP 專案或換到 AWS 時，該找哪個對應服務。指令會過期、會換平台；這幾個

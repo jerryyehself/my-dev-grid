@@ -7,7 +7,7 @@ name: Release
 # 規則與本機測試方式見 .github/scripts/release-from-changelog.sh。
 #
 # 這個 workflow 只打 tag、建 Release，不部署；部署仍然是 push 到 main 時
-# 由 deploy-cloud-run.yml 負責。
+# 由 deploy-lightsail.yml 負責。
 #
 # 只在 main 上跑：每次上線在 main 上只留一個 commit（docs/release.md §3），
 # 所以「寫上版本日期的那個 commit」就是 main 上部署的那個 commit。

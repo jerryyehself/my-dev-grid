@@ -1,0 +1,227 @@
+name: Deploy to Lightsail
+
+# 把 main 部署到正式環境的 Lightsail 主機。GitHub Actions 不直接連主機（主機不開放
+# SSH 給外部），而是用一個只有部署權限的 IAM 使用者的 access key 呼叫 AWS Systems
+# Manager Run Command，叫主機上的 SSM Agent 執行 deploy/lightsail/deploy.sh，
+# 等它跑完，把主機的輸出印在這裡；主機那邊失敗，這個 job 也失敗。
+#
+# 為什麼用 access key 而不是 OIDC：AWS 帳號目前是免費方案，不能建立 IAM identity
+# provider。帳號升級後改回 OIDC（不在 GitHub 存長期金鑰），做法見
+# docs/deployment-lightsail.md「之後改用 OIDC」。這把 key 的權限只有「對這台主機送
+# AWS-RunShellScript」與讀結果，外洩時的處理見同一份文件「access key 外洩時」。
+#
+# 主機上做的事（順序跟原本的 Cloud Run 部署相同）：切到這次的 commit → 建映像檔 →
+# migrate → ReferenceDataSeeder → 換 app 容器 → 確認 /up 回 200。細節寫在
+# deploy/lightsail/deploy.sh 開頭；AWS 端只需設定一次的步驟、退版方式見
+# docs/deployment-lightsail.md。
+#
+# 需要的設定（Settings > Secrets and variables > Actions）：
+#   variables：
+#     SSM_INSTANCE_ID        主機註冊成 SSM 受管節點後拿到的 ID（mi- 開頭）
+#     AWS_REGION             SSM 受管節點所在的區域（ap-southeast-2）
+#   secrets：
+#     AWS_ACCESS_KEY_ID      部署用 IAM 使用者的 access key
+#     AWS_SECRET_ACCESS_KEY
+# SSM_INSTANCE_ID 沒設之前，job 層級的 `if` 會直接跳過（不是紅色失敗）。secrets 不能
+# 放進 `if` 判斷，所以 SSM_INSTANCE_ID 設了、其他三個還沒設時，第一步會明確失敗。
+# 應用程式的環境變數與密鑰放在主機的 env 檔，不經過 GitHub。
+#
+# 這個 repo 是公開的，Actions 日誌任何人都看得到：受管節點 ID 一開始就遮蔽，
+# AWS 帳號 ID 由 configure-aws-credentials 遮蔽，不印 SSM 的 command ID；
+# migration 失敗訊息與 app 日誌只留在主機上（見 deploy.sh 開頭）。
+
+on:
+  push:
+    branches: [main]
+    # 只改文件的 push 不部署（D-107）：例如 CHANGELOG 寫上上線日期，映像檔內容不變，
+    # 重新部署只是白跑一次 build＋migration。
+    # 刻意只寫根目錄的 `*.md`、不寫 `**.md`：database/seeders/fixtures/articles/*.md
+    # 是 ArticleSeeder 讀的資料，會打包進映像檔，改了它要部署才能在正式環境重跑 seeder。
+    # `cloudflare/**` 是 API 前面那層轉發 Worker（跟後端映像檔無關，由 wrangler 另外部署），
+    # 只改 Worker 不該觸發後端部署。
+    # 這三個 pattern 跟 .dockerignore 排除的 `*.md`、`docs`、`cloudflare` 一致——不進映像檔的才跳過。
+    # 一次 push 裡只要有任何一個檔案不符合這三個 pattern，就照常部署。
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - 'cloudflare/**'
+  workflow_dispatch:
+    inputs:
+      ref:
+        # 退版：填上一版的 commit SHA（docs/deployment-lightsail.md「退版」）。
+        description: 要部署的 commit（完整 40 字元 SHA，必須在 main 的歷史裡）；留空＝main 目前最新的 commit
+        required: false
+        default: ''
+        type: string
+  # 每週重建、重新部署一次：Dockerfile 用的是浮動 tag（`php:8.4-fpm-alpine`），
+  # 只有重建（deploy.sh 用 `build --pull`）才會拉到 PHP／alpine 的安全修補。
+  # 時間是週二 02:23 UTC（台灣 10:23），分鐘數刻意避開整點。
+  # GitHub 會在 repo 60 天沒有活動時停用排程，到時要手動重新啟用。
+  schedule:
+    - cron: '23 2 * * 2'
+
+# 同一時間只跑一個部署（#81）：同時跑兩次 migration 不安全。
+# - cancel-in-progress: false：已經在跑的部署不中斷。
+# - GitHub 對同一個 group 最多保留一個「排隊中」的 run：連續合併三個時，第二個會被
+#   第三個取代、不會執行。第三個 commit 已經包含第二個的內容（含 migration），部署最新的就好。
+# - 主機上的 deploy.sh 另外用 flock 擋住同時執行（例如有人在主機上手動跑）。
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy via SSM Run Command
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # 只部署 main（CLAUDE.md「分支策略」）：push 已經限定 main，但手動執行可以選任何
+    # 分支，所以在這裡再擋一次。
+    if: github.ref == 'refs/heads/main' && vars.SSM_INSTANCE_ID != ''
+    # 不 checkout、不呼叫 GitHub API，GITHUB_TOKEN 不需要任何權限。
+    permissions: {}
+
+    steps:
+      # secrets 只檢查有沒有設，不印出任何內容。
+      - name: Check configuration
+        env:
+          INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
+          REGION: ${{ vars.AWS_REGION }}
+          HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+          HAS_SECRET_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          echo "::add-mask::$INSTANCE_ID"
+          missing=()
+          [ -n "$REGION" ] || missing+=("variable AWS_REGION")
+          [ "$HAS_KEY_ID" = true ] || missing+=("secret AWS_ACCESS_KEY_ID")
+          [ "$HAS_SECRET_KEY" = true ] || missing+=("secret AWS_SECRET_ACCESS_KEY")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::SSM_INSTANCE_ID 已設定，但還缺：${missing[*]}（設定方式見 docs/deployment-lightsail.md）"
+            exit 1
+          fi
+
+      - name: Resolve target commit
+        id: target
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          sha="${INPUT_REF:-$EVENT_SHA}"
+          sha="${sha,,}"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref 必須是完整的 40 字元 commit SHA（收到：$sha）"
+            exit 1
+          fi
+          # 是不是在 main 的歷史裡，由主機在執行任何東西之前檢查（git merge-base --is-ancestor）。
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 部署 \`$sha\`"
+            echo
+            echo "觸發：$GITHUB_EVENT_NAME"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      # AWS-RunShellScript 以 root、用 sh 執行下面的指令。這段只做三件事：
+      # 1. 以 ubuntu 身分 fetch main，確認這個 SHA 在 main 的歷史裡（不在就什麼都不跑）
+      # 2. 從「要部署的那個 commit」取出 deploy/lightsail/deploy.sh：腳本跟程式碼同一版，
+      #    退版到舊 commit 時跑的也是那一版的腳本
+      # 3. 以 ubuntu 身分執行它（git 與 docker compose 都不用 root）
+      # SHA 在上一步驗證過只有 [0-9a-f]，直接放進指令不會有注入問題。
+      - name: Send deploy command
+        id: send
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
+          INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
+        run: |
+          params="$(jq -n --arg sha "$SHA" '{
+            commands: [
+              "set -eu",
+              "SHA=\($sha)",
+              "ROOT=/opt/mdg",
+              "APP=/opt/mdg/app",
+              "script=$(mktemp /tmp/mdg-deploy.XXXXXX)",
+              "trap '\''rm -f \"$script\"'\'' EXIT",
+              "sudo -u ubuntu -H git -C \"$APP\" fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main",
+              "if ! sudo -u ubuntu -H git -C \"$APP\" merge-base --is-ancestor \"$SHA\" refs/remotes/origin/main; then echo \"$SHA 不在 origin/main 的歷史裡，不部署\" >&2; exit 1; fi",
+              "if ! sudo -u ubuntu -H git -C \"$APP\" show \"$SHA:deploy/lightsail/deploy.sh\" > \"$script\"; then echo \"$SHA 沒有 deploy/lightsail/deploy.sh（比這套部署方式更早的 commit），不能用這個 workflow 部署\" >&2; exit 1; fi",
+              "chmod 0644 \"$script\"",
+              "cd \"$ROOT\"",
+              "sudo -u ubuntu -H bash \"$script\" \"$SHA\""
+            ],
+            executionTimeout: ["2400"]
+          }')"
+          # --timeout-seconds：SSM 送不到主機（Agent 沒在跑、主機關機）時，10 分鐘後放棄。
+          command_id="$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "deploy ${SHA:0:12} (run $GITHUB_RUN_ID)" \
+            --timeout-seconds 600 \
+            --parameters "$params" \
+            --query Command.CommandId \
+            --output text)"
+          # command ID 不印出來（只寫進 step output 給下一步用）；在 AWS 主控台的
+          # Run Command 紀錄裡可以用 comment 的 run 編號找到這次的指令。
+          echo "command_id=$command_id" >> "$GITHUB_OUTPUT"
+
+      # 每 10 秒查一次，直到狀態不再是 Pending／InProgress／Delayed／Cancelling。
+      # 剛送出時 get-command-invocation 會先回 InvocationDoesNotExist，算暫時性錯誤；
+      # 連續 12 次（約 2 分鐘）查詢出錯，或總共等超過 40 分鐘，就判定失敗。
+      # 只有 Status=Success 算成功，其他結束狀態（Failed、TimedOut、Cancelled…）都失敗。
+      # 注意：這個 job 失敗或被取消，不會停止主機上已經在跑的部署。
+      - name: Wait for deploy result
+        env:
+          COMMAND_ID: ${{ steps.send.outputs.command_id }}
+          INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
+        run: |
+          err="$(mktemp)"
+          errors=0
+          deadline=$((SECONDS + 2400))
+          while :; do
+            if out="$(aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" --output json 2>"$err")"; then
+              errors=0
+              status="$(jq -r '.Status' <<<"$out")"
+              case "$status" in
+                Pending|InProgress|Delayed|Cancelling) ;;
+                *) break ;;
+              esac
+            else
+              errors=$((errors + 1))
+              if [ "$errors" -ge 12 ]; then
+                cat "$err" >&2
+                echo "::error::連續 $errors 次查不到部署結果，判定失敗（主機上的部署可能還在跑）"
+                exit 1
+              fi
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::等了 40 分鐘還沒有結果，判定失敗（主機上的部署可能還在跑）"
+              exit 1
+            fi
+            sleep 10
+          done
+
+          echo "::group::主機輸出（stdout）"
+          jq -r '.StandardOutputContent' <<<"$out"
+          echo "::endgroup::"
+          stderr_content="$(jq -r '.StandardErrorContent' <<<"$out")"
+          if [ -n "$stderr_content" ]; then
+            echo "::group::主機輸出（stderr）"
+            printf '%s\n' "$stderr_content"
+            echo "::endgroup::"
+          fi
+
+          details="$(jq -r '"\(.Status) / \(.StatusDetails) / exit \(.ResponseCode)"' <<<"$out")"
+          echo "結果：$details" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" != Success ]; then
+            echo "::error::部署失敗：$details"
+            exit 1
+          fi
+          echo "部署成功：$details"
