@@ -66,11 +66,13 @@ git push -u origin release/vX.Y.Z
 - Dependabot 的安全性更新只開在預設分支，PR 一定對 `main`。嚴重的照 §7；不嚴重的等上線 PR 合併後再合，接著照 §5 把 `main` 合回 `develop`。
 - 這個 repo 的 `.github/dependabot.yml` 不設 `target-branch`，版本更新的 PR 也對 `main`，處理方式同上。之後也不要把 `target-branch` 改成 `develop`。
 
-## 9. 部署目標：Cloud Run
+## 9. 部署目標：Lightsail
+
+正式環境是一台 Lightsail 主機，部署由 `deploy-lightsail.yml` 透過 AWS Systems Manager 叫主機執行 `deploy/lightsail/deploy.sh`。設定與細節見 [`deployment-lightsail.md`](deployment-lightsail.md)。
 
 ### 9.1 哪些情況會部署
 
-- `deploy-cloud-run.yml` 的 push、每週排程、手動執行都只在 `main` 上部署，手動執行選了其他分支會跳過。`develop` 與 `release/*` 都不部署。
+- `deploy-lightsail.yml` 的 push、每週排程、手動執行都只在 `main` 上部署，手動執行選了其他分支會跳過。`develop` 與 `release/*` 都不部署。
 - `release.yml` 也只在 `main` 上建 Release。
 
 ### 9.2 合進 `main` 前後的確認
@@ -79,13 +81,13 @@ git push -u origin release/vX.Y.Z
 
 - 這一批只要有任何一項 `CLAUDE.md`「高風險改動」列的東西，就照那一節把回滾方式、驗證範圍與資料安全檢查（含上線前、上線後的確認）寫進內部上線紀錄，上線 PR 只寫「已依內部清單完成」。
 - 上線 PR 合併前提醒使用者 §11 的備份（只有 §11.1 第二段的情況是必做）。
-- 部署（合進 `main`）後由使用者看一次 Cloud Logging，確認沒有新錯誤：Claude 的雲端沙盒沒有 GCP 權限，部署後提醒使用者去看，不自己宣稱看過。
+- 部署（合進 `main`）後確認「Deploy to Lightsail」那次 run 是綠的，再由使用者到主機上看一次 app 容器的日誌（`cd /opt/mdg && docker compose logs --since 30m app`），確認沒有新錯誤：Claude 的雲端沙盒連不到主機、也沒有 AWS 權限，部署後提醒使用者去看，不自己宣稱看過。
 
 ### 9.3 立即退版
 
-先照內部上線紀錄的回滾指令把 Cloud Run 流量切回上一個 revision（指令、退版維持多久、怎麼擋住之後的部署見 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §6.1），再照 §6 開 revert PR。
+用 `deploy-lightsail.yml` 的手動執行，`ref` 填上一版的 commit SHA，重新部署上一版（做法、資料庫的限制、退版後怎麼擋住之後的部署見 [`deployment-lightsail.md`](deployment-lightsail.md) §5 與 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §6.1），再照 §6 開 revert PR。
 
-部署失敗（新 revision 沒通過檢查）時流量沒動，不用退版，也不要手動跑 `--to-latest`。
+部署在換容器之前失敗（建置、migration、seeder）時，舊容器沒有動，不用退版。換上新容器之後 `/up` 沒過，新容器已經在接流量，要退版。
 
 ## 10. 資料庫 migration
 
@@ -95,39 +97,17 @@ git push -u origin release/vX.Y.Z
 
 ## 11. 上線前備份
 
-### 11.1 Cloud SQL on-demand 備份（提醒）
+### 11.1 資料庫備份（提醒）
 
-每次上線，在給使用者的上線前事項裡寫一行提醒：建議在 Cloud SQL 做一次 on-demand 備份（指令見 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §6.3）。這一行是提醒，不寫成勾選項目，免得沒勾被當成上線還沒完成。
+每次上線，在給使用者的上線前事項裡寫一行提醒：建議先備份一次正式資料庫（做法見 [`zero-downtime-migrations.md`](zero-downtime-migrations.md) §6.3）。這一行是提醒，不寫成勾選項目，免得沒勾被當成上線還沒完成。
 
-例外：這次上線帶了會刪除或大量改寫正式資料的 migration（刪欄位、刪資料、大量改寫，同 `zero-downtime-migrations.md` §6.3；看 §10 的清單）時，照 `zero-downtime-migrations.md` §6.3 必做，使用者確認備份完成後才合併。Claude 的雲端沙盒沒有 GCP 權限，不自己做、也不宣稱做過。退版需要還原資料時，先用這份。
+例外：這次上線帶了會刪除或大量改寫正式資料的 migration（刪欄位、刪資料、大量改寫，同 `zero-downtime-migrations.md` §6.3；看 §10 的清單）時，照 `zero-downtime-migrations.md` §6.3 必做，使用者確認備份完成後才合併。Claude 的雲端沙盒連不到主機，不自己做、也不宣稱做過。退版需要還原資料時，先用這份。
 
 ### 11.2 選做：本機異地備份
 
-想在本機另外留一份時，從下面三條路挑一條，越前面要裝的東西越少。`<PROJECT_ID>`、`<REGION>`、`<INSTANCE>`、`<DATABASE>`、`<BUCKET>`、`<DB_USER>` 換成實際的值。
-
-1. **主控台點選，不用安裝任何工具**：Cloud SQL 執行個體 →「匯出」→ 格式選 SQL、選資料庫、目的地選一個 Cloud Storage bucket（沒有就新建）→ 匯出完到 Cloud Storage 下載檔案 → 下載後把 bucket 裡那份刪掉。
-2. **Cloud Shell**（主控台內建的瀏覽器終端機）：
-
-   ```bash
-   gcloud sql export sql <INSTANCE> gs://<BUCKET>/<FILE>.sql --database=<DATABASE>
-   gcloud storage cp gs://<BUCKET>/<FILE>.sql .
-   cloudshell download <FILE>.sql
-   gcloud storage rm gs://<BUCKET>/<FILE>.sql
-   ```
-
-   匯出時回報權限不足的話，要先給執行個體的服務帳戶這個 bucket 的寫入權限。
-3. **本機指令**：裝 gcloud、Cloud SQL Auth Proxy、PostgreSQL 18 版用戶端。本機 `pg_dump` 的版本不能低於正式環境的 PostgreSQL 18。
-
-   ```bash
-   gcloud auth application-default login
-   cloud-sql-proxy <PROJECT_ID>:<REGION>:<INSTANCE> --port 5432
-   # 另開一個終端機
-   pg_dump -Fc -h 127.0.0.1 -p 5432 -U <DB_USER> -d <DATABASE> -f <FILE>.dump
-   pg_restore -l <FILE>.dump > /dev/null && echo 可以讀
-   ```
+§6.3 的 dump 檔放在主機上，主機壞掉就一起不見。想在自己的電腦另外留一份時，用 Lightsail 主控台的瀏覽器 SSH 把檔案下載下來（或 Lightsail 的執行個體快照，留在 AWS 上）。下載的做法還沒實際走過〔未驗證〕，第一次做時把步驟補進這裡。
 
 共通注意：
 
 - 檔案含使用者的登入資料：放加密的磁碟，不放進 repo 或雲端同步資料夾。
-- 這份不取代 §11.1 的 on-demand 備份；有做 on-demand 備份時，退版先用它還原。
-- 費用：以目前的資料量不到 1 美分；bucket 裡的檔案下載完就刪。
+- 這份不取代 §11.1 的備份；有做 §11.1 的備份時，退版先用它還原。

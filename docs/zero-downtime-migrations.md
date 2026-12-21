@@ -2,7 +2,7 @@
 
 改資料表結構之前照這份做。`CLAUDE.md`「資料庫結構變更的順序」是規則的精簡版；這份補上為什麼、怎麼分次、PostgreSQL 與 Laravel 的細節。這份只是文件，沒有任何自動檢查（D-125），追蹤 issue [#99](https://github.com/jerryyehself/my-dev-grid/issues/99)。
 
-**版本**：Laravel 13.30.1（`composer.lock`）。正式環境是 Cloud SQL PostgreSQL 18（`docs/infrastructure-concepts.md`；`docs/deployment-gcp.md` 第 3 步原本寫 16，已更正），CI 也是 `postgres:18`（`.github/workflows/tests.yml`）。下面的實測是在本機 PostgreSQL 16.14 上做的，引用的也是 PostgreSQL 16 文件；用到的鎖等級與 DDL 行為在 18 沒有已知差異，但沒有在 18 上重量過〔推論〕。
+**版本**：Laravel 13.30.1（`composer.lock`）。正式環境是 Lightsail 主機上 docker compose 跑的 `postgres:18-alpine`（[`deployment-lightsail.md`](deployment-lightsail.md)；Cloud Run 時期是 Cloud SQL PostgreSQL 18），CI 也是 `postgres:18`（`.github/workflows/tests.yml`）。下面的實測是在本機 PostgreSQL 16.14 上做的，引用的也是 PostgreSQL 16 文件；用到的鎖等級與 DDL 行為在 18 沒有已知差異，但沒有在 18 上重量過〔推論〕。
 
 **標記**：每個說法都標了根據。
 
@@ -15,28 +15,24 @@
 
 ## 1. 部署順序：哪一段時間新舊版本同時在跑
 
-`.github/workflows/deploy-cloud-run.yml` 的順序〔實測：讀 workflow〕：
+`deploy/lightsail/deploy.sh`（由 `.github/workflows/deploy-lightsail.yml` 透過 AWS Systems Manager 在主機上執行）的順序〔實測：讀腳本，並在本機 Docker 的假 compose 專案上跑過〕：
 
-1. 建置映像檔、推上 Artifact Registry
-2. **Run database migrations**：用新映像檔更新 Cloud Run Job，執行 `php artisan migrate --force`，`--wait` 等它跑完
-   - 接著 **Seed reference data**：同樣用 Cloud Run Job 跑 `php artisan db:seed --class=ReferenceDataSeeder --force`，補上新加的預設資料（分類、述詞）；失敗的話後面的步驟都不跑。下表把它算在第 2 步裡：舊版程式從這時候起也讀得到新的預設資料
-3. **Deploy new revision (no traffic)**：部署新 revision，但先不接流量（`--no-traffic --tag`，#107）
-4. **Probe candidate revision**：對 tag 專用網址檢查 `/up`、`/api/scopes`、`/api/<不存在的路徑>`；沒過的話 workflow 停在這裡，流量留在舊 revision
-5. **Switch traffic to new revision**：`gcloud run services update-traffic --to-latest`，100% 切到新 revision
-6. **Update GitHub sync job**：讓每天同步 GitHub 的 Job 也換成新映像檔
+1. 把主機上的 checkout 切到這次的 commit，`docker compose build --pull app` 建新映像檔；這時舊容器照常接流量
+2. **migrate**：用新映像檔開一次性的容器跑 `php artisan migrate --force`；失敗的話後面都不跑，舊容器繼續接流量
+   - 接著 **seeder**：同樣用一次性的容器跑 `php artisan db:seed --class=ReferenceDataSeeder --force`，補上新加的預設資料（分類、述詞）；失敗的話後面都不跑。下表把它算在第 2 步裡：舊版程式從這時候起也讀得到新的預設資料
+3. **換容器**：`docker compose up -d --force-recreate app`，先停舊容器、再起新容器
+4. **檢查**：在新容器裡打 `/up`，最多約 2 分鐘；沒過的話 workflow 失敗，但新容器已經在接流量，**不會自動退回**（§6.1）
 
-會用到這個資料庫的程式有三份，換到新版本的時間點都不一樣：
+| 時段 | 資料庫結構 | 接流量的 app 容器 |
+| --- | --- | --- |
+| 第 2 步之前 | 舊 | 舊 |
+| 第 2 步結束 → 第 3 步停掉舊容器 | **新** | **舊** |
+| 第 3 步：舊容器停了、新容器還沒起來 | 新 | **沒有**（caddy 連不到 app，約幾秒） |
+| 第 3 步之後 | 新 | 新 |
 
-| 時段 | 資料庫結構 | 服務（Cloud Run revision） | 每天同步的 Job |
-| --- | --- | --- | --- |
-| 第 2 步之前 | 舊 | 舊 | 舊 |
-| 第 2 步結束 → 第 5 步切流量 | **新** | **舊**（第 3、4 步的新 revision 只接檢查的請求） | 舊 |
-| 第 5 步切流量的過程 | 新 | **新舊兩版同時接請求** | 舊 |
-| 第 6 步之後 | 新 | 新 | 新 |
-
-- **舊程式跑在新結構上**：migration 那步結束到部署那步結束，2026-10-04、10-06 三次成功的部署都是 16～20 秒〔實測：GitHub Actions step 時間〕。改成先檢查再切流量（#107）之後，這段時間再加上第 4 步的檢查：正常是幾秒，碰到冷啟動要重試 `/up` 時最多約 1～2 分鐘〔推論，來自 workflow 的重試次數〕。但這段時間沒有上限：2026-10-02 run [36956715462](https://github.com/jerryyehself/my-dev-grid/actions/runs/36956715462) migration 成功、部署失敗，舊版就一直跑在新結構上，直到下一次部署成功〔實測〕。第 4 步檢查沒過也一樣：migration 已經跑完，舊版繼續跑在新結構上，直到下一次部署成功〔推論〕。
-- **切流量的時候兩版並存**：〔引用〕Cloud Run 文件：「In flight requests won't be dropped and may be directed to either a new revision or a previous revision during the transition period.」（[Rollbacks, gradual rollouts, and traffic migration](https://cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration)）。舊實例關閉前，「requests already being processed are given time to complete」（[Container runtime contract](https://cloud.google.com/run/docs/container-contract)）。workflow 用 `deploy-cloudrun` action 帶 `no_traffic: true` 和 `tag`，action 會原樣轉成 `gcloud run deploy --no-traffic --tag`（[action README](https://github.com/google-github-actions/deploy-cloudrun/blob/v2/README.md)）〔引用〕；新 revision 檢查通過後，第 5 步才一次把 100% 流量切過去，兩版並存發生在這一步〔推論，來自 workflow〕。
-- **同步 Job 最後才換**：上面查的三次成功部署，同步 Job 那步（現在的第 6 步）都沒有真的執行（2026-10-06 03:03 那次標記 `skipped`，另外兩次耗時 0 秒）〔實測〕，看起來是 `CLOUD_RUN_SYNC_JOB` 沒設〔推論〕。如果 Job 其實存在，它會一直跑某個舊映像檔，結構也要讓它能跑〔推論〕。repo 變數這邊看不到，所以〔未驗證〕。
+- **舊程式跑在新結構上**：migration 結束到舊容器停掉，正常是 seeder 加上換容器的時間，幾秒〔推論，來自腳本；Cloud Run 時期實測是 16～20 秒〕。但這段時間沒有上限：seeder 或換容器失敗時，舊版就一直跑在新結構上，直到下一次部署成功〔推論〕。Cloud Run 時期 2026-10-02 run [36956715462](https://github.com/jerryyehself/my-dev-grid/actions/runs/36956715462) 就是 migration 成功、部署失敗〔實測〕。
+- **換容器時新舊兩版不會同時接請求**：單台主機、沒有藍綠部署，`--force-recreate` 是先停後起，中間會斷線幾秒〔推論，來自 compose 的行為〕。所以「上一版程式」與「這一版程式」不會在同一時間寫資料庫，但兩版仍然都會跑在新結構上（上一條）。
+- **每天同步 GitHub 的工作**：Cloud Run 時期由 Cloud Scheduler 觸發一個 Job，Job 的映像檔在部署最後才換。Lightsail 上怎麼排程還沒定（[`deployment-lightsail.md`](deployment-lightsail.md) §1）；排了的話，要看它跑的是哪一版程式，結構也要讓它能跑〔未驗證〕。
 - **連續合併會跳過中間的部署**：workflow 的 `concurrency` 一個 group 只留一個排隊中的 run。〔引用〕GitHub 文件：「By default, any existing pending job or workflow in the same concurrency group will be canceled and the new queued job or workflow will take its place.」（[Control the concurrency of workflows and jobs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)）。所以分次部署的第 1 步和第 2 步如果合併得太近，第 1 步可能根本沒部署，第 2 步的 migration 就會在**第 0 版**程式還在跑的時候執行〔推論〕。
 - **合進 `develop` 不部署，上線才部署**：平常的 PR 合進 `develop`，每週上線一次才部署（流程見 [`release.md`](release.md)）。同一次上線帶到的 PR 會在同一次部署裡一起跑 migration，效果跟上一條「連續合併」一樣，第 1 步和第 2 步會變成同一次部署〔推論〕。所以這份文件說的「一次部署」，在這個流程裡就是「一次上線」。
 
@@ -80,7 +76,7 @@
 
 ### 3.0 通則
 
-- 每一步一個 PR。**上一步已經上線（部署 workflow 綠燈、新 revision 拿到 100% 流量）之後，才把下一步合進 `develop`**，兩步不能在同一個上線 PR 裡（§1）。等不到下一次固定上線的話，問使用者要不要另外加開一次。
+- 每一步一個 PR。**上一步已經上線（部署 workflow 綠燈、新容器通過 `/up` 檢查）之後，才把下一步合進 `develop`**，兩步不能在同一個上線 PR 裡（§1）。等不到下一次固定上線的話，問使用者要不要另外加開一次。
 - 每一步都檢查兩件事：上一版程式能不能跑在這一步的結構上（§1）；這一步上線後如果要退回上一版程式，上一版能不能跑在這一步的結構上（§6）。
 - **資料庫欄位改名，不代表 API 欄位要跟著改**。前端（`my-dev-grid-front`）是另外部署的，`ImplementationResource` 可以繼續輸出舊的 key，對應到新欄位。要改 API 是另一件事，順序跟這份一樣：先兩個都給，前端改完再拿掉。
 - 回填的 migration 照 `CLAUDE.md`：PR 寫執行前後的筆數。
@@ -233,8 +229,8 @@ if (DB::getDriverName() === 'pgsql') {
 - `SET LOCAL` 只在這支 migration 的 transaction 裡有效，不會影響後面的 migration。〔引用〕「The effects of SET LOCAL last only till the end of the current transaction, whether committed or not.」（[SET](https://www.postgresql.org/docs/16/sql-set.html)）。〔實測〕在 migration 裡查 `show lock_timeout` 得到 `3s`（測試時設 3 秒），transaction 層級 1。
 - `$withinTransaction = false` 的 migration 不能直接用 `SET LOCAL`：「Issuing this outside of a transaction block emits a warning and otherwise has no effect.」（同上）〔引用〕。要用的話，把那一句自己包進 `DB::transaction()`（§4.3 的唯一索引）。
 - 包 `pgsql` 判斷，是因為 CI 也跑 SQLite（§5.3）。
-- 逾時之後：migration 回滾，Job 失敗，workflow 停在部署之前，正式環境還是舊結構＋舊程式。等一下再從 Actions 重跑（`workflow_dispatch`）就好〔推論〕。`gcloud run jobs execute --wait` 在執行失敗時會不會回傳非 0，讓 workflow 停下來〔未驗證〕：`gcloud` 說明只寫「Wait until the execution has completed running before exiting」。
-- 每天 03:17（Asia/Taipei）的 GitHub 同步會寫 `implementations`、`techniques` 跟 pivot 表（`docs/deployment-gcp.md` 第 10 步）。帶著改這幾張表的 migration 的上線 PR，避開這個時段合併〔推論〕。
+- 逾時之後：migration 回滾，`php artisan migrate` 回傳非 0，`deploy.sh` 停在換容器之前（本機用假 app 實測過非 0 會讓腳本停下來〔實測〕），正式環境還是舊結構＋舊程式。等一下再從 Actions 重跑（`workflow_dispatch`）就好〔推論〕。
+- 每天的 GitHub 同步會寫 `implementations`、`techniques` 跟 pivot 表。Cloud Run 時期排在 03:17（Asia/Taipei），Lightsail 上的排程還沒定（§1）。有排程的話，帶著改這幾張表的 migration 的上線 PR，避開那個時段合併〔推論〕。
 
 ### 4.3 建索引：`->online()`（CREATE INDEX CONCURRENTLY）
 
@@ -446,30 +442,21 @@ SCHEMA_DIFF_CONFIRM_WIPE=1 DB_CONNECTION=pgsql DB_HOST=127.0.0.1 DB_PORT=<port> 
 
 ## 6. 回滾
 
-### 6.1 程式退版（Cloud Run revision）
+### 6.1 程式退版：重新部署上一版的 commit
 
-```bash
-gcloud run revisions list --service=my-dev-grid-api --region=asia-east1
-gcloud run services update-traffic my-dev-grid-api --region=asia-east1 --to-revisions=<上一個 revision>=100
-```
+GitHub → Actions → **Deploy to Lightsail** → **Run workflow**，分支選 `main`，`ref` 填上一版的 40 字元 commit SHA。步驟與怎麼找 SHA 見 [`deployment-lightsail.md`](deployment-lightsail.md) §5。
 
-- 照 §3 分次部署的話，每一步的結構都跟上一版程式相容，所以程式退版是安全的〔推論〕。這也是分次部署的主要目的：**程式可以退版，結構不用跟著退**。
-- **退版會維持到下一次部署成功為止**（#107 起）。〔引用〕Cloud Run 本身的規則是「If you split traffic between multiple revisions or assigned traffic to a previous revision, all subsequent deployments use that traffic split pattern going forward.」（[Rollbacks, gradual rollouts, and traffic migration](https://cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration)），但 workflow 每次都是 `--no-traffic` 部署、檢查通過後自己跑 `update-traffic --to-latest`，不管服務原本的流量是不是固定在舊 revision〔推論，來自 workflow〕。所以：
-  - 修好的版本合進 `main`（修補 PR 或下一次上線 PR）、部署成功，流量就自己切到新版，**不用再手動切回 `--to-latest`**（#107 之前要，現在不用）。
-  - 反過來，退版之後**任何**合併到 `main` 的 PR（上線 PR、修補 PR）、或手動執行 workflow，都會把流量切到 `main` 的最新版，包括還帶著那個問題的版本（檢查只看 `/up`、`/api/scopes`、404，抓不到所有問題）。修好之前要擋住部署，先停用 workflow，修好再打開：
+- 照 §3 分次部署的話，每一步的結構都跟上一版程式相容，所以程式退版是安全的〔推論〕。這也是分次部署的主要目的：**程式可以退版，結構不用跟著退**。退版會用上一版的程式跑一次 `migrate --force` 與 seeder：migrate 只會往前、不會還原已經跑過的 migration，seeder 只補不刪，所以結構與預設資料都維持目前的樣子〔推論，來自 Laravel 的行為〕。
+- **退版只維持到下一次部署為止**：退版之後**任何**合併到 `main` 的 PR（上線 PR、修補 PR）、每週排程、或不帶 `ref` 的手動執行，都會把 `main` 的最新版部署上去，包括還帶著那個問題的版本（檢查只看 `/up`，抓不到大部分問題）。修好之前要擋住部署，先停用 workflow，修好再打開：
 
     ```bash
-    gh workflow disable deploy-cloud-run.yml --repo jerryyehself/my-dev-grid
-    gh workflow enable deploy-cloud-run.yml --repo jerryyehself/my-dev-grid
+    gh workflow disable deploy-lightsail.yml --repo jerryyehself/my-dev-grid
+    gh workflow enable deploy-lightsail.yml --repo jerryyehself/my-dev-grid
     ```
 
-- **部署失敗時不用退版**：第 4 步檢查沒過，流量根本沒動，還在原本的 revision；workflow 會把那次的 tag 移掉。那個 revision 本身還在（0% 流量），看它的日誌：
-
-  ```bash
-  gcloud logging read 'resource.type=cloud_run_revision AND resource.labels.revision_name=<revision>' --freshness=1h --limit=50
-  ```
-
-- **部署失敗之後不要手動跑 `--to-latest`**：沒通過檢查的 revision 還是服務的 LATEST（`status.latestReadyRevisionName`），`--to-latest` 會把流量切給它〔推論〕。手動調流量一律用 `--to-revisions=<revision>=100`，先用上面的 `revisions list` 確認名字。
+- **部署在換容器之前失敗時不用退版**：建置、migrate、seeder 失敗，舊容器沒有動。migrate 失敗前已經成功的 migration 會留著（每一支各自一個 transaction，§5.1）。
+- **換上新容器之後 `/up` 沒過要退版**：腳本不會自動退回，新容器已經在接流量。日誌在主機的 `~ubuntu/mdg-deploy-logs/` 底下（`app.log`）。
+- 只能退到含有 `deploy/lightsail/deploy.sh` 的 commit；比這套部署方式更早的 commit 會被拒絕。
 
 ### 6.2 結構退版：往前修
 
@@ -477,14 +464,17 @@ gcloud run services update-traffic my-dev-grid-api --region=asia-east1 --to-revi
 
 ### 6.3 會刪資料的 migration：先備份
 
-- `docs/deployment-gcp.md` 建 Cloud SQL 時帶了 `--no-backup`，現在正式環境有沒有開自動備份〔未驗證〕。
-- 刪欄位、刪資料、大量改寫的 migration，在帶著它的 PR 合併進 `main`（上線 PR 或修補 PR）之前，先手動做一次備份：
+- 正式資料庫是主機上 docker compose 的 `db` 容器，不是代管資料庫；主機有沒有開 Lightsail 自動快照〔未驗證〕。
+- 刪欄位、刪資料、大量改寫的 migration，在帶著它的 PR 合併進 `main`（上線 PR 或修補 PR）之前，先手動做一次備份。從 Lightsail 主控台的瀏覽器 SSH 登入主機：
 
   ```bash
-  gcloud sql backups create --instance=my-dev-grid-db --description="before <PR 編號>"
+  cd /opt/mdg
+  sudo -u ubuntu docker compose exec -T db sh -c 'u="${POSTGRES_USER:-postgres}"; pg_dump -U "$u" -d "${POSTGRES_DB:-$u}" -Fc' > ~/mdg-before-<PR 編號>.dump
+  sudo -u ubuntu docker compose exec -T db pg_restore -l < ~/mdg-before-<PR 編號>.dump > /dev/null && echo 可以讀
   ```
 
-  〔引用〕「On-demand backups are backups that can be created at any time. These are useful if you are about to perform a risky operation on your database」「You can create on-demand backups for any instance, whether the instance has automatic backups enabled or not.」（[Cloud SQL for PostgreSQL: About backups](https://cloud.google.com/sql/docs/postgres/backup-recovery/backups)）
+  `POSTGRES_USER`／`POSTGRES_DB` 是 `postgres` 映像檔從 `db.env` 讀到的環境變數（沒設時映像檔的預設都是 `postgres`），在容器裡展開，不用把帳號寫進指令〔推論：沒有在正式主機上跑過〕。另一個選擇是在 Lightsail 主控台對執行個體做一次快照（整台主機，含資料庫的 volume）。
+- 改寫既有資料的 migration（條件式寫入、上線前唯讀預檢、依實際改過的列回滾）的寫法，見 [`conventions/data.md`](conventions/data.md)「改寫正式環境既有資料的 migration」。
 
 ---
 
@@ -493,18 +483,18 @@ gcloud run services update-traffic my-dev-grid-api --region=asia-east1 --to-revi
 改到 `database/migrations/` 的 PR，合進 `develop` 之前逐項確認；上線 PR 合進 `main` 之前，對這一批的每一支 migration 再確認一次：
 
 - [ ] **上一版程式**跑在這次的新結構上還正常嗎？（§1：沒刪、沒改名它還在用的欄位；沒加它不會填的 NOT NULL 欄位）
-- [ ] 這次的程式跑在**上一版的結構**上也正常嗎？（退版、切流量的時候會發生）
+- [ ] 這次的程式跑在**上一版的結構**上也正常嗎？（migration 中途失敗、之後重新部署時會發生）
 - [ ] 刪除、改名、改型別、加 NOT NULL 都已經照 §3 拆開，這個 PR 只做其中一步？
-- [ ] 上一步已經上線：部署綠燈、流量 100% 在新 revision 上，而且不會跟這次在同一個上線 PR 裡？（§1、§3.0）
+- [ ] 上一步已經上線：部署綠燈、新容器通過 `/up` 檢查，而且不會跟這次在同一個上線 PR 裡？（§1、§3.0）
 - [ ] 上線 PR 的說明列出了這一批所有的 migration？（[`release.md`](release.md) §10）
 - [ ] 會拿 ACCESS EXCLUSIVE 的語句加了 `SET LOCAL lock_timeout`？（§4.2）
 - [ ] 新索引用了 `->online()`，而且那支 migration 設了 `$withinTransaction = false`、只放這一個索引？唯一索引在 PostgreSQL 上照 §4.3 分兩步，掛約束那一句包在自己的 transaction 裡加 `SET LOCAL lock_timeout`？（§4.3）
 - [ ] `change()` 把要保留的 `default`、`comment`、`nullable` 都寫出來了？（§5.2）
 - [ ] 原生 SQL 有用 `pgsql` 判斷包起來，CI 的 SQLite 和 PostgreSQL 都綠？（§5.3）
 - [ ] 回填的值保留了原本的意思？（§3.4：null 代表草稿，不能填 1）內部上線紀錄寫了執行前後的筆數？
-- [ ] 會刪資料的話，先做了 on-demand 備份？（§6.3）
+- [ ] 會刪資料的話，先做了備份？（§6.3）
 - [ ] 內部上線紀錄寫了回滾指令、PR 說明寫了已依內部清單完成（`CLAUDE.md` 高風險改動）？退版到修好之前，要不要先停用部署 workflow？（§6.1）
-- [ ] 改到 `implementations`、`techniques` 或 pivot 表的話，避開 03:17 的同步？（§4.2）
+- [ ] 改到 `implementations`、`techniques` 或 pivot 表的話，避開每天同步的時段？（§4.2）
 
 ---
 
@@ -516,9 +506,7 @@ gcloud run services update-traffic my-dev-grid-api --region=asia-east1 --to-revi
 - [PostgreSQL wiki: Transactional DDL in PostgreSQL](https://wiki.postgresql.org/wiki/Transactional_DDL_in_PostgreSQL:_A_Competitive_Analysis)
 - [Laravel 13.x: Database Migrations](https://laravel.com/docs/13.x/migrations)
 - Laravel v13.30.1 原始碼：[Migration.php](https://github.com/laravel/framework/blob/v13.30.1/src/Illuminate/Database/Migrations/Migration.php)、[Migrator.php](https://github.com/laravel/framework/blob/v13.30.1/src/Illuminate/Database/Migrations/Migrator.php)、[PostgresGrammar.php](https://github.com/laravel/framework/blob/v13.30.1/src/Illuminate/Database/Schema/Grammars/PostgresGrammar.php)
-- Cloud Run：[Rollbacks, gradual rollouts, and traffic migration](https://cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration)、[Container runtime contract](https://cloud.google.com/run/docs/container-contract)
-- [Cloud SQL for PostgreSQL: About backups](https://cloud.google.com/sql/docs/postgres/backup-recovery/backups)
-- [google-github-actions/deploy-cloudrun v2 README](https://github.com/google-github-actions/deploy-cloudrun/blob/v2/README.md)
+- 部署流程與 AWS 端的來源：[`deployment-lightsail.md`](deployment-lightsail.md)（Cloud Run 時期引用的 Cloud Run／Cloud SQL 文件已隨部署方式移除）
 - [GitHub Actions: Control the concurrency of workflows and jobs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 - Martin Fowler（Danilo Sato）：[ParallelChange](https://martinfowler.com/bliki/ParallelChange.html)
 - GoCardless：[Zero-downtime Postgres migrations - the hard parts](https://gocardless.com/blog/zero-downtime-postgres-migrations-the-hard-parts/)

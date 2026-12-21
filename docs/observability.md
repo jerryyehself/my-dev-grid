@@ -2,6 +2,8 @@
 
 正式環境（Cloud Run）怎麼從日誌與告警判斷發生了什麼事。部署與 GCP 設定見 `docs/deployment-gcp.md`。
 
+> **待更新**：2026-12 起正式環境改在 Lightsail（`docs/deployment-lightsail.md`），日誌在主機上用 `docker compose logs app` 看，沒有接 Cloud Logging。下面 Cloud Logging／Cloud Run 的查詢與告警是搬遷前的做法；日誌格式本身（`LOG_CHANNEL` 決定）不受部署方式影響。
+
 ## 記了什麼
 
 `LOG_CHANNEL=cloud_run`（`config/logging.php`，部署 workflow 已設定）時，每一筆日誌是寫到 stderr 的**一行 JSON**，Cloud Logging 會解析成 `jsonPayload`。本機（`.env.example` 的 `stack`／`single`）不受影響，維持人看得懂的文字格式。
@@ -159,7 +161,7 @@ vocabulary 的隱私註記：「All fields logged after event type should be con
 | request id | `app/Http/Middleware/AssignRequestId.php`，在 `bootstrap/app.php` 以 `prepend` 掛成最外層全域 middleware |
 | JSON 格式 | `app/Logging/CloudLoggingFormatter.php`、`app/Logging/RequestLogProcessor.php` |
 | 安全與稽核事件 | 名稱與等級 `app/Enums/SecurityEvent.php`、寫法 `app/Logging/SecurityLog.php`；403／429 在 `bootstrap/app.php` 的 `respond()`；後台稽核 `app/Logging/AdminAudit.php`（`AppServiceProvider::boot` 掛 observer，pivot 在 `app/Traits/SyncsPivotRelations.php`，文章匯入在 `app/Services/ArticleSourceService.php`） |
-| `LOG_CHANNEL=cloud_run`、`GOOGLE_CLOUD_PROJECT` | `.github/workflows/deploy-cloud-run.yml`（服務；兩個 Job 也用 `cloud_run`）、`.env.production.example` |
+| `LOG_CHANNEL=cloud_run`、`GOOGLE_CLOUD_PROJECT` | Lightsail 主機上的 `app.env`（Cloud Run 時期由已移除的 `deploy-cloud-run.yml` 設定）、`.env.production.example` |
 | php-fpm `log_limit` | `Dockerfile`。php-fpm 預設把超過 1024 字元的 worker 輸出折成多行，會讓單行 JSON 失效；`message` 另外在 30000 位元組截斷，確保一行在上限內 |
 
 php.net 對 `log_limit` 的說明：「Log limit for the logged lines which allows to log messages longer than 1024 characters without wrapping. Default value: 1024.」<https://www.php.net/manual/en/install.fpm.configuration.php>

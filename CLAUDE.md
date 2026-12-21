@@ -28,7 +28,7 @@ force push、`git reset --hard`、跳過 hook（`--no-verify`）這類本來就�
 
 # 分支策略（2026-10-27 使用者確認）
 
-`main` 接正式環境部署（push 到 `main` 會觸發 `.github/workflows/deploy-cloud-run.yml`），`develop` 是開發用的整合分支：合進 `develop` 不會部署到任何地方，只跑 CI。平常的 PR 從 `origin/develop` 開、對 `develop`。上線、合回 `develop`、嚴重安全問題的修補、Dependabot、帶 migration 的 PR 與退版，動手前讀 [`docs/release.md`](docs/release.md)，那份是上線流程唯一的規則來源。要不要上線一律先問使用者，就算 CI 全過也一樣。
+`main` 接正式環境部署（push 到 `main` 會觸發 `.github/workflows/deploy-lightsail.yml`），`develop` 是開發用的整合分支：合進 `develop` 不會部署到任何地方，只跑 CI。平常的 PR 從 `origin/develop` 開、對 `develop`。上線、合回 `develop`、嚴重安全問題的修補、Dependabot、帶 migration 的 PR 與退版，動手前讀 [`docs/release.md`](docs/release.md)，那份是上線流程唯一的規則來源。要不要上線一律先問使用者，就算 CI 全過也一樣。
 
 # 高風險改動與資料庫結構變更（2026-09-28 使用者同意採用）
 
@@ -38,10 +38,10 @@ force push、`git reset --hard`、跳過 hook（`--no-verify`）這類本來就�
 
 - 登入與授權：Sanctum、Socialite（Google/LINE）、Policy、`routes/web.php` 的 `/auth/*`
 - 資料庫 migration，以及任何會刪除或大量改寫資料的程式
-- 部署管線：`.github/workflows/deploy-cloud-run.yml`、`Dockerfile`、`docker/`、Secret Manager／環境變數
+- 部署管線：`.github/workflows/deploy-lightsail.yml`、`deploy/lightsail/`、`Dockerfile`、`docker/`、部署用的 AWS 憑證與 IAM 權限、主機上的 env 檔／環境變數
 
 這些改動開 PR 前，把下面三項寫進內部上線紀錄（不放在這個公開 repo）。PR 說明只寫一句「回滾方式、驗證範圍與資料安全檢查已依內部清單完成」，不貼指令、查詢、服務或排程名稱與檢查結果細節：
-1. **回滾方式**：具體指令，不是「必要時回滾」。程式碼退版是把 Cloud Run 流量切回上一個 revision，指令與退版後怎麼擋住其他部署見 [`docs/zero-downtime-migrations.md`](docs/zero-downtime-migrations.md) §6.1，部署失敗時的處理見 [`docs/release.md`](docs/release.md) §9.3。資料庫退版要看 migration 的 `down()` 能不能在不掉資料的情況下還原，不能的話要寫明補救方式。
+1. **回滾方式**：具體指令，不是「必要時回滾」。程式碼退版是用部署 workflow 重新部署上一版的 commit，做法與退版後怎麼擋住其他部署見 [`docs/zero-downtime-migrations.md`](docs/zero-downtime-migrations.md) §6.1，部署失敗時的處理見 [`docs/release.md`](docs/release.md) §9.3。資料庫退版要看 migration 的 `down()` 能不能在不掉資料的情況下還原，不能的話要寫明補救方式。
 2. **驗證範圍**：CI 的 PHPUnit（sqlite 與 pgsql 兩種都要過），加上針對這次改動的手動確認步驟。動到部署管線（`Dockerfile`、`docker/`、workflow、環境變數）、日誌／middleware／`bootstrap/app.php`／`config/`，或 `composer.lock` 相依套件的 PR，請求合併前要先跑 `scripts/smoke-test.sh`（用 repo 的 Dockerfile 建映像檔，接暫存 PostgreSQL，以 production 設定跑起來再探測），把它印出的摘要表記進內部上線紀錄；PR 說明只寫 smoke test 已跑、是否全部通過。跑不起來就在 PR 裡寫明沒跑（原因記在內部上線紀錄），不要默默略過。這個 repo 是公開的，PR 裡不要帶內部討論或使用者的原話。
 3. **資料安全檢查**：會不會誤刪資料、影響範圍有沒有限制在該限制的地方。
 

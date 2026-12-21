@@ -4,7 +4,7 @@
 
 需要用程式碼把資料填進資料庫時，寫成 seeder（`database/seeders/`），不要寫成 migration。
 
-- **預設資料**（分類、述詞這類程式要有才能運作的資料）**只放在 seeder**，加進 `ReferenceDataSeeder` 呼叫的 seeder 裡。部署流程在 `php artisan migrate --force` 之後自動跑 `php artisan db:seed --class=ReferenceDataSeeder --force`（`.github/workflows/deploy-cloud-run.yml`「Seed reference data」），新加的預設資料跟著部署進正式環境，舊資料庫不用另外寫 migration 補。本機的 `migrate:fresh --seed`（`DatabaseSeeder`）跑的也是同一支。
+- **預設資料**（分類、述詞這類程式要有才能運作的資料）**只放在 seeder**，加進 `ReferenceDataSeeder` 呼叫的 seeder 裡。部署流程在 `php artisan migrate --force` 之後自動跑 `php artisan db:seed --class=ReferenceDataSeeder --force`（`deploy/lightsail/deploy.sh`，由 `.github/workflows/deploy-lightsail.yml` 執行），新加的預設資料跟著部署進正式環境，舊資料庫不用另外寫 migration 補。本機的 `migrate:fresh --seed`（`DatabaseSeeder`）跑的也是同一支。
 - **migration**：結構變更，以及修正**既有**資料（改名、改分類、合併重複），正常情況下每支只執行一次。例子：`2026_09_09_000000_reclassify_vue3_topic_from_packagetool_to_framework.php`（修正一次錯誤分類）。seeder 只會「沒有才建」，改不到已經存在的資料，所以這類修正還是寫 migration。
 - **其他 seeder**：不在部署時跑，需要時手動 `php artisan db:seed --class=X`。例如 `ArticleSeeder`（文章內容，會蓋回 fixture）、`GitHubReposSnapshotSeeder`（沒有 GitHub API 時的替代資料）、`RepoLineageRelationsSeeder`（要先有同步進來的 repo）。
 - **舊做法，不要再用**：在部署會自動跑 seeder 之前，新增的預設資料要 migration、seeder 各放一份（migration 補舊資料庫、seeder 建新資料庫，再用測試檢查兩份一致），例如 `2026_09_30_190100_add_technique_version_relations.php`＋`RelationSeeder`＋`RelationSourceVocabularyTest`。已經跑過的 migration 留著不刪，`RelationSeeder` 也還在讀它的常數；之後新增預設資料只改 seeder。
@@ -25,6 +25,32 @@
 - README 兩張 ER 圖（`docs/readme/er_model_*.svg`）不畫資料表與欄位：概念圖畫基礎類別與基礎述詞，機制圖畫類別階層、述詞三元組與兩種邊。只有這些改變時（新增或刪除基礎類別、基礎述詞，或改變述詞、邊的組成方式），同一個 PR 一起改圖，子類與子述詞的表格也一起改；當下改不了，就開 issue 寫明圖上哪裡要改。只加欄位或資料表不用改圖。
 - 想看這一支 migration 前後的結構差異（資料表、欄位、索引、外鍵），在本機跑 `scripts/migration-schema-diff.sh <migration>`，用法與限制見 [`docs/zero-downtime-migrations.md`](../zero-downtime-migrations.md) §5.5。
 
+## 改寫正式環境既有資料的 migration
+
+上面「寫 migration」管每一支資料修正 migration 都要有的做法；這一節是**會改寫或刪除正式環境既有的列**的 migration 多加的四條。只改結構、不碰既有列的不用看。這類 migration 寫的時候看到的資料，跟上線那天資料庫裡的資料不一定一樣（後台改過、同步改過、中間又有別的 migration），所以每一步都要驗證，不能靠「應該是這樣」。
+
+- **條件式寫入，並核對筆數**：`UPDATE`／`DELETE` 的 `WHERE` 除了挑出列，還要把預期的舊值一起寫進去（舊的述詞、舊的欄位值；那一列不該被人改過的話，加 `manually_set_at` 仍是 null），舊值對不上的列就不動。寫完拿回傳的筆數跟預期比，不一樣就丟例外，讓 transaction 整個回滾，不要只記一筆 log 就繼續。
+
+  ```php
+  $affected = DB::table('technique_implementation')
+      ->where('id', $row->id)
+      ->where('relation_id', $oldRelationId)  // 舊值還是預期的那個
+      ->whereNull('manually_set_at')          // 沒被後台指定過
+      ->update(['relation_id' => $newRelationId]);
+
+  if ($affected !== 1) {
+      throw new RuntimeException("預期改 1 列，實際 {$affected} 列");
+  }
+  ```
+
+  全新的資料庫或測試環境本來就沒有這些資料，照上面的規則先整批跳過；「資料庫有資料、但對不上預期」才是要丟例外的情況，不要跟「沒有資料」混成同一種跳過。
+- **上線前唯讀預檢**：合併進 `main`（上線）之前，用只讀的查詢（`SELECT`）對正式環境資料列出 migration 會動到的每一列（id、舊值、`manually_set_at`、是否已停用），跟預期的筆數與內容逐列對過。對到 0 筆、或比預期多，都**停止上線**，回頭改 migration 或預期，不要在 log 留一筆 warning 就放行。列出的列是正式資料，記進內部上線紀錄，PR 說明只寫已確認筆數吻合，不貼列的內容。
+- **回滾依據是實際改過的列**：`up()` 實際改了哪幾列、原值是什麼，要記下來：id 與原值存進備份表，或寫進 log 的 JSON，`down()` 照那份記錄還原。不要用「所有 `manually_set_at` 等於某個固定時間」這類共用記號去反推改過哪些列：同一個時間值可能也出現在別支 migration、或原本就有那個值的列上，還原時會連不相干的列一起改。「寫 migration」裡憑記號還原的例外，只適用舊值固定、改的列又很少的情況；`up()` 是依條件篩選、改了哪幾列要看資料才知道的，照這一條記 id 與原值。
+- **選列要把大小寫、版本、別名、改用鏈算進去**：同一個技術或述詞在資料裡可能有不同大小寫、分版本的另一筆（正式名含版本）、已被合併成別名的舊名、已停用而改用另一筆的情況。用小寫字串完全相等去比，會漏列，也會選到已經停用的那一筆。判斷「這個名稱指的是哪一筆」用現有的邏輯，不要自己寫一份比對：
+  - 述詞：`Relation::resolveByName()`，沿「改用」往下找到仍在使用的那一條。
+  - 技術：名稱比對的鍵是 `NomenResolver::normalize()`，別名在 `res_labels`（`TechniqueMerger` 合併時把舊正式名寫成隱藏別名）；停用的技術沿 `Technique::replacementPath()`／`inUse()` 找到仍在使用的那一筆。
+  - migration 本身不引用 `App\Models`（見上面「寫 migration」），所以不是在 migration 裡呼叫這些方法：預檢時用它們（例如在 `php artisan tinker`）找出會選到的列，migration 裡用 `DB::table()` 把同樣的條件寫出來（`res_labels.normalized`、`deprecated_at`、`replaced_by_id`），再用預檢的結果核對兩邊選到同一批列。
+
 ## 寫 seeder
 
 - 要能重跑：跑兩次不能多出資料、不能蓋掉後台改過的內容、不能把後台刪掉的建回來。可以在後台編輯的資料，用 `withTrashed()->firstOrCreate(['name' => …], …)`（`ScopeSeeder`、`RelationSeeder`）；內容完全由 fixture 決定的，用 `updateOrCreate`（`ArticleSeeder`，所以不能在部署時跑）。由 `SeederIdempotencyTest`、`ReferenceDataSeederTest` 守住。
@@ -42,6 +68,6 @@
 migration 跑完到新版上線之間，舊版程式還在用新的資料庫結構接流量，所以只做向下相容的新增（加欄位、加資料表、加索引），刪除或改名欄位要分次上線。「一次上線」就是一次部署，部署只發生在合進 `main` 的時候（`CLAUDE.md`「分支策略」）。
 
 - 回填或刪除資料的 migration：PR 裡記錄執行前後的筆數，說明怎麼確認影響範圍正確；大量改寫資料時，先用查詢確認筆數再動手。
-- 會刪資料的 migration 第一次在正式環境跑之前，先確認資料庫有開自動備份：`docs/deployment-gcp.md` 建立 instance 的指令帶了 `--no-backup`。
+- 會刪資料的 migration 第一次在正式環境跑之前，先照 [`zero-downtime-migrations.md`](../zero-downtime-migrations.md) §6.3 做一次備份：正式資料庫跑在 Lightsail 主機的 docker compose 裡，不是代管資料庫，主機有沒有開自動快照〔未驗證〕。
 
 每種變更的分次步驟、PostgreSQL 的鎖與 `lock_timeout`、用 `->online()` 建索引、回滾、合併前的檢查清單，都在 [`docs/zero-downtime-migrations.md`](../zero-downtime-migrations.md)，不要在這裡重寫一份。回滾方式與資料安全檢查寫進內部上線紀錄、PR 說明只寫已依內部清單完成，見 `CLAUDE.md`「高風險改動與資料庫結構變更」。

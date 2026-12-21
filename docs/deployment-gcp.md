@@ -1,5 +1,7 @@
 # 部署到 GCP（Cloud Run + Cloud SQL）
 
+> **歷史紀錄**：2026-12 起正式環境改在 Lightsail（[`deployment-lightsail.md`](deployment-lightsail.md)），`deploy-cloud-run.yml` 已移除，這份只保留當時的做法。
+
 後端部署目標：Cloud Run（全代管）+ Cloud SQL for PostgreSQL，區域為 `asia-east1`。追蹤 issue [#10](https://github.com/jerryyehself/my-dev-grid/issues/10)。
 
 這個 repo 裡已經做好的部分（不用再動）：

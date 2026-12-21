@@ -4,6 +4,13 @@
 
 格式依循 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號依循[語意化版本](https://semver.org/lang/zh-TW/)。後端與前端（[`my-dev-grid-front`](https://github.com/jerryyehself/my-dev-grid-front)）各自獨立編版號。`v1.0.0` 是網站正式公開（移除 Cloudflare Access）的那一版，在那之前的內部版本都視為預發行，不逐版列出。
 
+## [1.7.1] - 2026-12-21
+
+### 變更
+
+- 正式環境的後端部署從 Cloud Run 改到 Lightsail：新增 `.github/workflows/deploy-lightsail.yml`，push 到 `main`（只改文件的不部署）、每週排程、手動執行（可用 `ref` 退版）時，透過 AWS Systems Manager 叫主機執行新增的 `deploy/lightsail/deploy.sh`（切到指定 commit → 建映像 → `migrate --force` → `ReferenceDataSeeder` → 換 app 容器 → 檢查 `/up`）；刪除 `deploy-cloud-run.yml`。API 與資料表沒有變動；換容器時會有幾秒的中斷。新增 `docs/deployment-lightsail.md`，`docs/release.md`、`docs/zero-downtime-migrations.md`、README 等改成描述 Lightsail，`docs/deployment-gcp.md` 標為歷史紀錄（#285）。
+- 文件：資料規則（`docs/conventions/data.md`）新增「改寫正式環境既有資料的 migration」一節，補上條件式寫入並核對筆數、上線前唯讀預檢、依實際改過的列回滾、選列要算進大小寫與別名四條規則（#284）。
+
 ## [1.7.0] - 2026-12-19
 
 ### 新增
@@ -268,6 +275,7 @@ GitHub 同步
 - CORS 只放行前端網址，refresh、session、登出只接受 `Origin` 等於前端網址的請求（commit `38b9e19`, #70, #85）。
 - 升級 `league/commonmark` 至 2.10.3，修正兩個安全公告（#86）。
 
+[1.7.1]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.7.1
 [1.7.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.7.0
 [1.6.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.6.0
 [1.5.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.5.0
