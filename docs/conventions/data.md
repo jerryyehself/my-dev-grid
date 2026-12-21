@@ -4,7 +4,7 @@
 
 需要用程式碼把資料填進資料庫時，寫成 seeder（`database/seeders/`），不要寫成 migration。
 
-- **預設資料**（分類、述詞這類程式要有才能運作的資料）**只放在 seeder**，加進 `ReferenceDataSeeder` 呼叫的 seeder 裡。部署流程在 `php artisan migrate --force` 之後自動跑 `php artisan db:seed --class=ReferenceDataSeeder --force`（`.github/workflows/deploy-cloud-run.yml`「Seed reference data」），新加的預設資料跟著部署進正式環境，舊資料庫不用另外寫 migration 補。本機的 `migrate:fresh --seed`（`DatabaseSeeder`）跑的也是同一支。
+- **預設資料**（分類、述詞這類程式要有才能運作的資料）**只放在 seeder**，加進 `ReferenceDataSeeder` 呼叫的 seeder 裡。部署流程在 `php artisan migrate --force` 之後自動跑 `php artisan db:seed --class=ReferenceDataSeeder --force`（`deploy/lightsail/deploy.sh`，由 `.github/workflows/deploy-lightsail.yml` 執行），新加的預設資料跟著部署進正式環境，舊資料庫不用另外寫 migration 補。本機的 `migrate:fresh --seed`（`DatabaseSeeder`）跑的也是同一支。
 - **migration**：結構變更，以及修正**既有**資料（改名、改分類、合併重複），正常情況下每支只執行一次。例子：`2026_09_09_000000_reclassify_vue3_topic_from_packagetool_to_framework.php`（修正一次錯誤分類）。seeder 只會「沒有才建」，改不到已經存在的資料，所以這類修正還是寫 migration。
 - **其他 seeder**：不在部署時跑，需要時手動 `php artisan db:seed --class=X`。例如 `ArticleSeeder`（文章內容，會蓋回 fixture）、`GitHubReposSnapshotSeeder`（沒有 GitHub API 時的替代資料）、`RepoLineageRelationsSeeder`（要先有同步進來的 repo）。
 - **舊做法，不要再用**：在部署會自動跑 seeder 之前，新增的預設資料要 migration、seeder 各放一份（migration 補舊資料庫、seeder 建新資料庫，再用測試檢查兩份一致），例如 `2026_09_30_190100_add_technique_version_relations.php`＋`RelationSeeder`＋`RelationSourceVocabularyTest`。已經跑過的 migration 留著不刪，`RelationSeeder` 也還在讀它的常數；之後新增預設資料只改 seeder。
@@ -68,6 +68,6 @@
 migration 跑完到新版上線之間，舊版程式還在用新的資料庫結構接流量，所以只做向下相容的新增（加欄位、加資料表、加索引），刪除或改名欄位要分次上線。「一次上線」就是一次部署，部署只發生在合進 `main` 的時候（`CLAUDE.md`「分支策略」）。
 
 - 回填或刪除資料的 migration：PR 裡記錄執行前後的筆數，說明怎麼確認影響範圍正確；大量改寫資料時，先用查詢確認筆數再動手。
-- 會刪資料的 migration 第一次在正式環境跑之前，先確認資料庫有開自動備份：`docs/deployment-gcp.md` 建立 instance 的指令帶了 `--no-backup`。
+- 會刪資料的 migration 第一次在正式環境跑之前，先照 [`zero-downtime-migrations.md`](../zero-downtime-migrations.md) §6.3 做一次備份：正式資料庫跑在 Lightsail 主機的 docker compose 裡，不是代管資料庫，主機有沒有開自動快照〔未驗證〕。
 
 每種變更的分次步驟、PostgreSQL 的鎖與 `lock_timeout`、用 `->online()` 建索引、回滾、合併前的檢查清單，都在 [`docs/zero-downtime-migrations.md`](../zero-downtime-migrations.md)，不要在這裡重寫一份。回滾方式與資料安全檢查寫進內部上線紀錄、PR 說明只寫已依內部清單完成，見 `CLAUDE.md`「高風險改動與資料庫結構變更」。

@@ -5,8 +5,8 @@ name: Workflow lint
 # pull request 上跑；兩個工具各自一個 job，互不影響。
 #
 # - zizmor 的設定在 .github/zizmor.yml（有明文理由的例外放那裡）。
-# - zizmor 只擋 low 以上的發現；info 等級（例如 deploy-cloud-run.yml 把 repository variables
-#   放進 run 區塊）不擋，要看的話本機跑 `zizmor --offline .github/workflows`。
+# - zizmor 只擋 low 以上的發現；info 等級（例如把 repository variables 放進 run 區塊）
+#   不擋，要看的話本機跑 `zizmor --offline .github/workflows`。
 # - zizmor 用 --offline：不需要 token、結果固定；代價是需要連線查資料的稽核（例如已知有
 #   漏洞的 action 版本）不會跑，那部分由 dependabot 的 github-actions 更新負責。
 
