@@ -30,11 +30,15 @@ use RuntimeException;
  * 讀不出主版號就連到不分版本的。
  *
  * 述詞依證據決定：
- * - 程式裡有證據（語言統計扣掉 IGNORED_LANGUAGES，加上套件對照表解析出來的技術）寫 `usedBy`（技術 usedBy 專案，
+ * - 程式裡有證據（語言統計扣掉 IGNORED_LANGUAGES 與太小的語言，加上套件對照表解析出來的技術）寫 `usedBy`（技術 usedBy 專案，
  *   是 `uses` 的反向）。
  * - 只出現在 topic、程式裡沒有證據的寫 `subjectOfProject`（技術是這個專案的主題，反向是 `projectAbout`）。
  * - 「有沒有程式證據」用小寫 title 比，不看版本：topic `vue` 解析成 Vue、套件 `vue@^3` 解析成 Vue 3，
  *   兩者是同一個技術，算有證據。不能用節點 id 比，有版本與沒版本是兩筆。
+ *
+ * 語言在這個 repo 裡不到 `NomenResolver::MIN_LANGUAGE_BYTES` 就當作沒看到（見 is_too_small_language()）：
+ * 不建技術、不新增邊、不更新 last_seen_at，舊的邊照常留著。只看位元組數，不看占比。套件清單與 topic 不受影響，
+ * 所以這個語言另外有套件證據就照樣寫 `usedBy`，只有 topic 就照 topic 的規則。
  *
  * 同步只升不降：已經是 `subjectOfProject` 的邊，之後看到程式證據就改成 `usedBy`；已經是 `usedBy` 的邊，
  * 這次只剩 topic 證據也不改成 `subjectOfProject`。GitService 讀不到語言或清單檔時會記 log、回空陣列，
@@ -152,6 +156,12 @@ class SaveReposDataService
     public const IGNORED_LANGUAGES = ['hack'];
 
     /**
+     * 不套位元組門檻的 GitHub 語言名稱（小寫）：檔案在就是證據，大小看不出有沒有用到。`procfile` 是 Heroku 的
+     * 部署設定檔（見 AUTHORITY），通常只有一兩行。
+     */
+    private const SIZE_EXEMPT_LANGUAGES = ['procfile'];
+
+    /**
      * Technique 的官方文件網站：網址與文件標題，以其 title 小寫為 key（自 2026-09-30 起以不分大小寫的方式查找，
      * 那時 topic 的變體開始解析成 `Vue` 之類的標準名稱）。
      *
@@ -245,8 +255,10 @@ class SaveReposDataService
             };
 
             // 解析順序照舊：語言、topic、套件。順序決定新技術建立的先後，跟述詞無關
+            $languageBytes = $repo['language_bytes'] ?? [];
             $languageTechniques = collect($repo['languages'] ?? [])
-                ->reject(fn ($language) => $this->is_ignored_language($language))
+                ->reject(fn ($language) => $this->is_ignored_language($language)
+                    || $this->is_too_small_language($language, $languageBytes))
                 ->map(fn ($language) => $resolve($language, 'language'))
                 ->filter();
             // 是 FRAMEWORK_BASE_LANGUAGE 已知的 framework/library topic 就歸類到
@@ -388,6 +400,19 @@ class SaveReposDataService
     private function is_ignored_language(string $name): bool
     {
         return in_array(mb_strtolower($name), self::IGNORED_LANGUAGES, true);
+    }
+
+    /**
+     * @param  array<string, int>  $languageBytes  語言名稱 => 位元組數（`GitService` 的 `language_bytes`）；
+     *                                             舊快照沒有這份資料，沒有大小的語言不算太小
+     */
+    private function is_too_small_language(string $name, array $languageBytes): bool
+    {
+        $bytes = $languageBytes[$name] ?? null;
+
+        return is_int($bytes)
+            && $bytes < NomenResolver::MIN_LANGUAGE_BYTES
+            && ! in_array(mb_strtolower($name), self::SIZE_EXEMPT_LANGUAGES, true);
     }
 
     public function save_repos_content($repo)
