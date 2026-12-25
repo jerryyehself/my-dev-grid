@@ -7,6 +7,7 @@ use App\Http\Requests\StoreTechniqueRequest;
 use App\Http\Requests\UpdateTechniqueRequest;
 use App\Http\Resources\TechniqueResource;
 use App\Models\Technique;
+use App\Services\ImpliedBaseTechniques;
 use App\Services\TechniqueMerger;
 use App\Traits\SyncsPivotRelations;
 use Dedoc\Scramble\Attributes\Endpoint;
@@ -62,7 +63,7 @@ class TechniqueController extends Controller
 
     #[Endpoint(
         title: '取得技術',
-        description: '回傳單一技術，含所屬分類、關聯的實作（未登入時不含設為不公開的），以及關聯的文件（未登入時不含草稿）。',
+        description: '回傳單一技術，含所屬分類、關聯的實作（未登入時不含設為不公開的），以及關聯的文件（未登入時不含草稿）。不分版本的技術不列同時關聯它某個版本的實作（那些實作列在版本底下）。',
     )]
     public function show(Technique $technique)
     {
@@ -71,6 +72,7 @@ class TechniqueController extends Controller
             'documentations' => fn ($query) => $query->visibleToViewer(),
             'implementations' => fn ($query) => $query->visibleToViewer(),
         ]);
+        ImpliedBaseTechniques::fromDatabase()->applyToTechnique($technique);
 
         return response()->json(new TechniqueResource($technique));
     }
