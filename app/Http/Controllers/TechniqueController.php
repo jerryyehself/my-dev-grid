@@ -79,7 +79,7 @@ class TechniqueController extends Controller
 
     #[Endpoint(
         title: '更新技術',
-        description: '更新技術欄位；有帶文件或實作時一併同步關聯。需要登入並有更新權限。',
+        description: '更新技術欄位；有帶文件或實作時一併同步關聯，沒帶到的會移除：讀取端點會略過已連到某個版本的實作，不要把讀到的 `implementations` 原樣送回。需要登入並有更新權限。',
     )]
     public function update(UpdateTechniqueRequest $request, Technique $technique)
     {

@@ -82,7 +82,7 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '更新實作',
-        description: '更新實作欄位；有帶文件或技術時一併同步關聯。需要登入並有更新權限。',
+        description: '更新實作欄位；有帶文件或技術時一併同步關聯，沒帶到的會移除：讀取端點會略過版本已經代表的技術，不要把讀到的 `techniques` 原樣送回。需要登入並有更新權限。',
     )]
     public function update(UpdateImplementationRequest $request, Implementation $implementation)
     {
