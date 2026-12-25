@@ -7,6 +7,7 @@ use App\Http\Requests\StoreImplementationRequest;
 use App\Http\Requests\UpdateImplementationRequest;
 use App\Http\Resources\ImplementationResource;
 use App\Models\Implementation;
+use App\Services\ImpliedBaseTechniques;
 use App\Traits\SyncsPivotRelations;
 use Dedoc\Scramble\Attributes\Endpoint;
 use Illuminate\Support\Arr;
@@ -18,7 +19,7 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '列出實作',
-        description: '回傳所有實作，依標題排序，每筆含所屬分類與關聯的技術。可用 `type` 查詢參數依類型篩選，`type` 不是整數時回 422。未登入時不含設為不公開的實作。',
+        description: '回傳所有實作，依標題排序，每筆含所屬分類與關聯的技術。同一個實作同時關聯某個不分版本的技術與它的版本（例如 Vue 與 Vue 3）時，只列版本那一筆。可用 `type` 查詢參數依類型篩選，`type` 不是整數時回 422。未登入時不含設為不公開的實作。',
     )]
     public function index(IndexImplementationRequest $request)
     {
@@ -27,6 +28,8 @@ class ImplementationController extends Controller
             ->when($request->filled('type'), fn ($query) => $query->where('type', $request->validated('type')))
             ->orderBy('title')
             ->get();
+        $implied = ImpliedBaseTechniques::fromDatabase();
+        $implementations->each(fn (Implementation $implementation) => $implied->applyToImplementation($implementation));
 
         return response()->json([
             'type' => Str::of(Implementation::class)
@@ -64,7 +67,7 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '取得實作',
-        description: '回傳單一實作，含所屬分類、關聯的技術，以及關聯的文件（未登入時不含草稿）。設為不公開的實作對未登入的人等同不存在，回 404。',
+        description: '回傳單一實作，含所屬分類、關聯的技術（同時關聯某個不分版本的技術與它的版本時，只列版本那一筆），以及關聯的文件（未登入時不含草稿）。設為不公開的實作對未登入的人等同不存在，回 404。',
     )]
     public function show(Implementation $implementation)
     {
@@ -72,13 +75,14 @@ class ImplementationController extends Controller
         abort_unless($implementation->is_visible || Implementation::viewerCanSeeHidden(), 404);
 
         $implementation->load(['scope', 'documentations' => fn ($query) => $query->visibleToViewer(), 'techniques']);
+        ImpliedBaseTechniques::fromDatabase()->applyToImplementation($implementation);
 
         return response()->json(new ImplementationResource($implementation));
     }
 
     #[Endpoint(
         title: '更新實作',
-        description: '更新實作欄位；有帶文件或技術時一併同步關聯。需要登入並有更新權限。',
+        description: '更新實作欄位；有帶文件或技術時一併同步關聯，沒帶到的會移除：讀取端點會略過版本已經代表的技術，不要把讀到的 `techniques` 原樣送回。需要登入並有更新權限。',
     )]
     public function update(UpdateImplementationRequest $request, Implementation $implementation)
     {
