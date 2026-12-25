@@ -6,6 +6,7 @@ use App\Models\EntityRelation;
 use App\Models\Implementation;
 use App\Models\Relation;
 use App\Models\Technique;
+use App\Models\TechniqueImplementationLink;
 use Illuminate\Support\Collection;
 
 /**
@@ -14,7 +15,8 @@ use Illuminate\Support\Collection;
  * 同一個專案同時連到沒有版本的技術（Vue）和它的版本（Vue 3，`Vue 3 isVersionOf Vue`）時，只輸出版本那一條：
  * 用哪一版已經知道了，沒有版本的那一條從 `isVersionOf` 推得出來。只看兩端有沒有連到，不看兩條邊各是什麼述詞。
  * 只影響讀取的輸出，資料庫的列照舊。圖譜、最短路徑、首頁版面與實作、技術的讀取端點都用這一份規則；
- * 寫入端點的回應，以及述詞的邊清單（`RelationEdgeQuery`，管理資料用），照樣列出資料庫裡的每一條。
+ * 寫入端點的回應，以及管理資料用的述詞的邊清單（`RelationEdgeQuery`）與技術的連結清單（`TechniqueLinks`，另外標出
+ * 哪幾條會被略過），照樣列出資料庫裡的每一條。
  *
  * 版本關係在建立時一次讀完，之後逐一判斷不再查資料庫。
  */
@@ -89,22 +91,37 @@ final class ImpliedBaseTechniques
      */
     public function applyToTechnique(Technique $technique): void
     {
+        $covered = $this->versionsByImplementation($technique);
+
+        $technique->setRelation(
+            'implementations',
+            $technique->implementations->reject(fn (Implementation $implementation) => isset($covered[$implementation->id]))->values(),
+        );
+    }
+
+    /**
+     * 同時連到 $technique 某個版本的專案：讀取端點略過 $technique 連到這些專案的連結。
+     *
+     * @return array<int, list<int>> 專案 id => 它連到的版本（技術 id，由小到大）
+     */
+    public function versionsByImplementation(Technique $technique): array
+    {
         $versionIds = array_keys(array_filter(
             $this->basesByVersion,
             fn (array $baseIds) => in_array($technique->id, $baseIds, true),
         ));
         if ($versionIds === []) {
-            return;
+            return [];
         }
 
-        $covered = Implementation::whereKey($technique->implementations->modelKeys())
-            ->whereHas('techniques', fn ($query) => $query->whereKey($versionIds))
-            ->pluck('id', 'id');
+        $versions = [];
+        $links = TechniqueImplementationLink::whereIn('technique_id', $versionIds)->distinct()->orderBy('technique_id')
+            ->get(['implementation_id', 'technique_id']);
+        foreach ($links as $link) {
+            $versions[(int) $link->implementation_id][] = (int) $link->technique_id;
+        }
 
-        $technique->setRelation(
-            'implementations',
-            $technique->implementations->reject(fn (Implementation $implementation) => $covered->has($implementation->id))->values(),
-        );
+        return $versions;
     }
 
     /**

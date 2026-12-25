@@ -115,7 +115,7 @@ php artisan test                        # 全套測試
 
 ## API
 
-讀（`index` / `show`）完全公開，寫（`store` / `update` / `destroy`）收斂到 `auth:sanctum`，實際擋權邏輯在 `app/Policies`。路由定義見 `routes/api.php`。
+讀（`index` / `show`）完全公開（表中註明需要登入的除外），寫（`store` / `update` / `destroy`）收斂到 `auth:sanctum`，實際擋權邏輯在 `app/Policies`。路由定義見 `routes/api.php`。
 
 | 端點 | 說明 |
 | --- | --- |
@@ -126,6 +126,8 @@ php artisan test                        # 全套測試
 | `GET /api/relations/{id}/edges` | 一條述詞底下的邊，分頁 |
 | `GET/POST/PUT/DELETE /api/documentations` | 文件／文章。`body` 欄位存 Markdown 原文。寫入需要登入 |
 | `GET/POST/PUT/DELETE /api/techniques` | 技術。寫入 API 已經有了（需要登入），但 `my-dev-grid-front` 還沒有管理畫面，實際資料靠 GitHub sync 自動 find-or-create，已知限制見 [`docs/tech-debt.md`](docs/tech-debt.md) |
+| `GET /api/techniques/{id}/links` | 一個技術的每一條連結（實作、文章、其他文件、其他技術），含讀取端點因為版本而略過的。需要登入 |
+| `GET /api/techniques/{id}/merge-preview` | 合併前列出會搬、會刪的連結與衝突，不寫資料，規則跟真的合併是同一套。需要登入 |
 | `GET/POST/PUT/DELETE /api/implementations` | 實作／專案。同上 |
 
 ### 認證
