@@ -83,6 +83,30 @@ final class ArticleReader
         return $article !== null && $this->isVisibleToViewer($article) ? $article : null;
     }
 
+    /**
+     * 要修改或刪除的文章。只認目前的編號，不換成另一個編號再找：舊分頁拿著搬家前的編號來存檔時，不能改到
+     * 它沒看過的那一份。不過濾草稿：寫入都要先登入。
+     *
+     * 已經改存成作品的文章，寫入還沒有支援，回 409：文章明明打得開，回 404 會讓人以為它不見了。
+     *
+     * @param  string  $id  網址上的值，還沒驗證
+     */
+    public function findForWriting(string $id): Documentation
+    {
+        $article = Implementation::isPositiveBigint($id) ? $this->findByCurrentId((int) $id) : null;
+
+        abort_if($article === null, 404);
+        abort_if($article instanceof Implementation, 409, '這篇文章已經換了存放的地方，目前還不能修改或刪除。');
+
+        return $article;
+    }
+
+    /** 寫入之後重新讀一次，讓寫入端點的回應跟讀取端點完全相同（連結的順序、日期的格式、資料庫的預設值）。 */
+    public function reload(Documentation $article): Documentation
+    {
+        return $this->documentations()->findOrFail($article->id);
+    }
+
     private function findByCurrentId(int $id): Documentation|Implementation|null
     {
         return $this->works()->find($id) ?? $this->documentations()->find($id);

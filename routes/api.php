@@ -122,5 +122,6 @@ Route::middleware('auth:sanctum')->group(function () {
         'documentations' => DocumentationController::class,
         'techniques' => TechniqueController::class,
         'implementations' => ImplementationController::class,
+        'articles' => ArticleController::class,
     ], ['except' => ['index', 'show']]);
 });

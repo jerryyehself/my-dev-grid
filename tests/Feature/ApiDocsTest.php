@@ -243,6 +243,36 @@ class ApiDocsTest extends TestCase
         $this->assertSame(['string', 'null'], $fields['body']['type']);
     }
 
+    #[TestDox('文章的寫入端點在文件中有完整的請求、回應與錯誤')]
+    public function test_article_writes_are_described()
+    {
+        $document = $this->document();
+        $operations = [
+            '201' => $document['paths']['/articles']['post'],
+            '200' => $document['paths']['/articles/{article}']['put'],
+        ];
+
+        foreach ($operations as $status => $operation) {
+            $response = $operation['responses'][$status]['content']['application/json']['schema']['properties'];
+            $this->assertSame('#/components/schemas/ArticleResource', $response['data']['$ref']);
+            $this->assertArrayHasKey('422', $operation['responses']);
+        }
+        foreach (['put', 'delete'] as $method) {
+            $operation = $document['paths']['/articles/{article}'][$method];
+            $this->assertSame('integer', $operation['parameters'][0]['schema']['type']);
+            $this->assertArrayHasKey('404', $operation['responses']);
+            $this->assertArrayHasKey('409', $operation['responses']);
+        }
+
+        // 請求的欄位跟文件端點同一套
+        foreach (['Store', 'Update'] as $mode) {
+            $this->assertSame(
+                $document['components']['schemas']["{$mode}DocumentationRequest"]['properties'],
+                $document['components']['schemas']["{$mode}ArticleRequest"]['properties'],
+            );
+        }
+    }
+
     #[TestDox('文件中的錯誤回應採用 problem details')]
     public function test_error_responses_use_problem_details()
     {

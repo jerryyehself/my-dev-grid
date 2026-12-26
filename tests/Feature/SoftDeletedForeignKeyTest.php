@@ -32,6 +32,7 @@ class SoftDeletedForeignKeyTest extends TestCase
 
     private const MODELS = [
         'documentation' => Documentation::class,
+        'article' => Documentation::class,
         'technique' => Technique::class,
         'implementation' => Implementation::class,
     ];
@@ -39,6 +40,7 @@ class SoftDeletedForeignKeyTest extends TestCase
     /** 每種請求有哪些外鍵欄位（清單欄位以第 0 筆代表）。 */
     private const FOREIGN_KEYS = [
         'documentation' => ['type', 'techniques.0.id', 'techniques.0.relation_id', 'implementations.0.id', 'implementations.0.relation_id'],
+        'article' => ['type', 'techniques.0.id', 'techniques.0.relation_id', 'implementations.0.id', 'implementations.0.relation_id'],
         'technique' => ['type', 'documentations.0.id', 'documentations.0.relation_id', 'implementations.0.id', 'implementations.0.relation_id'],
         'implementation' => ['type', 'documentations.0.id', 'documentations.0.relation_id', 'techniques.0.id', 'techniques.0.relation_id'],
         'relation' => ['subject_id', 'object_id', 'reverse_id'],
@@ -216,6 +218,11 @@ class SoftDeletedForeignKeyTest extends TestCase
         }
 
         $type = Scope::factory()->create(['parent_class' => $top->id]);
+        // 文章端點只收 `post`，而且更新的那一篇本身要是文章：要刪除 `type` 時刪另一個分類，不能刪到 `post`
+        $post = $own === 'article' ? Scope::factory()->create(['name' => 'post', 'parent_class' => $top->id]) : null;
+        if ($only !== 'type') {
+            $type = $post ?? $type;
+        }
         $payload = ['type' => $type->id, 'title' => 'Own title'];
         $targets = ['type' => $type];
 
@@ -234,7 +241,7 @@ class SoftDeletedForeignKeyTest extends TestCase
         }
 
         $plural = Str::plural($own);
-        $existing = self::MODELS[$own]::factory()->create(['type' => $type->id]);
+        $existing = self::MODELS[$own]::factory()->create(['type' => ($post ?? $type)->id]);
 
         return [$mode === 'store' ? "/api/{$plural}" : "/api/{$plural}/{$existing->id}", $payload, $targets];
     }

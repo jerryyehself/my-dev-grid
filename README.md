@@ -130,6 +130,7 @@ php artisan test                        # 全套測試
 | `GET/POST/PUT/DELETE /api/relations` | 述詞。15 條全部成對可逆，`reverse_id` 互指；被任何邊引用後大部分欄位鎖定唯讀（僅 `note` 可改）。寫入需要登入 |
 | `GET /api/relations/{id}/edges` | 一條述詞底下的邊，分頁 |
 | `GET /api/articles`、`GET /api/articles/{id}` | 文章，不管存在 `documentations` 還是已經改成作品（`article_contents`），欄位都一樣。部分文章有新舊兩個編號（`App\Services\ArticleIdMap`），兩個都查得到同一篇，回應的 `id` 是目前的編號 |
+| `POST/PUT/DELETE /api/articles` | 寫入文章，目前仍存在 `documentations`，驗證與連帶動作跟 `/api/documentations` 相同（`App\Services\DocumentationWriter`），但只收文章，而且只認目前的編號。需要登入 |
 | `GET/POST/PUT/DELETE /api/documentations` | 文件／文章。`body` 欄位存 Markdown 原文。寫入需要登入 |
 | `GET/POST/PUT/DELETE /api/techniques` | 技術。寫入 API 已經有了（需要登入），但 `my-dev-grid-front` 還沒有管理畫面，實際資料靠 GitHub sync 自動 find-or-create，已知限制見 [`docs/tech-debt.md`](docs/tech-debt.md) |
 | `GET /api/techniques/{id}/links` | 一個技術的每一條連結（實作、文章、其他文件、其他技術），含讀取端點因為版本而略過的。需要登入 |

@@ -6,24 +6,13 @@ use App\Http\Requests\StoreDocumentationRequest;
 use App\Http\Requests\UpdateDocumentationRequest;
 use App\Http\Resources\DocumentationResource;
 use App\Models\Documentation;
-use App\Services\ArticleCitationLinker;
-use App\Services\ArticleUnitSync;
-use App\Traits\SyncsPivotRelations;
+use App\Services\DocumentationWriter;
 use Dedoc\Scramble\Attributes\Endpoint;
-use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use Illuminate\Validation\ValidationException;
-use InvalidArgumentException;
 
 class DocumentationController extends Controller
 {
-    use SyncsPivotRelations;
-
-    public function __construct(
-        private readonly ArticleUnitSync $unitSync,
-        private readonly ArticleCitationLinker $citationLinker,
-    ) {}
+    public function __construct(private readonly DocumentationWriter $writer) {}
 
     #[Endpoint(
         title: '列出文件',
@@ -54,24 +43,7 @@ class DocumentationController extends Controller
     {
         $this->authorize('create', Documentation::class);
 
-        $data = $request->validated();
-        $citationTitles = Documentation::isArticleType($data['type'] ?? null)
-            ? $this->citationLinker->prefetchTitles([(string) ($data['body'] ?? '')])
-            : [];
-
-        $documentation = DB::transaction(function () use ($data, $citationTitles) {
-            $documentation = Documentation::create(Arr::except($data, ['techniques', 'implementations']));
-
-            if (isset($data['techniques'])) {
-                $this->syncPivot($documentation->techniques(), $data['techniques']);
-            }
-            if (isset($data['implementations'])) {
-                $this->syncPivot($documentation->implementations(), $data['implementations']);
-            }
-            $this->syncArticleContent($documentation, $citationTitles);
-
-            return $documentation;
-        });
+        $documentation = $this->writer->create($request->validated());
 
         return response()->json([
             'data' => new DocumentationResource($documentation->load(['scope', 'techniques', 'implementations'])),
@@ -101,27 +73,7 @@ class DocumentationController extends Controller
     {
         $this->authorize('update', $documentation);
 
-        $data = $request->validated();
-        // 內文或分類要變、而且改完是文章，才會同步引用：先在 transaction 外抓好新來源的標題
-        $body = array_key_exists('body', $data) ? (string) $data['body'] : (string) $documentation->body;
-        $type = $data['type'] ?? $documentation->type;
-        $citationTitles = Documentation::isArticleType($type) && ($body !== (string) $documentation->body || (int) $type !== (int) $documentation->type)
-            ? $this->citationLinker->prefetchTitles([$body])
-            : [];
-
-        $isUpdated = DB::transaction(function () use ($data, $documentation, $citationTitles) {
-            $isUpdated = $documentation->update(Arr::except($data, ['techniques', 'implementations']));
-
-            if (isset($data['techniques'])) {
-                $this->syncPivot($documentation->techniques(), $data['techniques']);
-            }
-            if (isset($data['implementations'])) {
-                $this->syncPivot($documentation->implementations(), $data['implementations']);
-            }
-            $this->syncArticleContent($documentation, $citationTitles);
-
-            return $isUpdated;
-        });
+        $isUpdated = $this->writer->update($documentation, $request->validated());
 
         return response()->json([
             'data' => new DocumentationResource($documentation->load(['scope', 'techniques', 'implementations'])),
@@ -140,40 +92,10 @@ class DocumentationController extends Controller
         $this->authorize('delete', $documentation);
 
         $title = $documentation->title;
-        // 刪除之後 model 事件會重算被引用文件的發布狀態，跟刪除包在同一個 transaction
-        DB::transaction(fn () => $documentation->delete());
+        $this->writer->delete($documentation);
 
         return response()->json([
             'message' => "$title was deleted.",
         ]);
-    }
-
-    /**
-     * 文章的內文有變就重新切段落單位、重新同步來源節的引用，跟寫文件在同一個 transaction（呼叫端包著），
-     * 跟匯入同一個做法：在後台改來源節，跟改原稿再匯入的結果一樣（拿掉一項來源，那條引用邊也刪掉）。
-     *
-     * 新增，或更新時內文或分類變了才同步：只改標題等欄位時不動；分類改成文章時，
-     * 內文沒變也要做一次。不是文章的文件不切段，也不讀引用。
-     * 引用的警告（網址太長、對到已刪除的文件）不回給後台：回應沒有放警告的欄位，網址太長另外有記 log。
-     * 新建的被引用文件用呼叫端在 transaction 外先抓好的標題（`ArticleCitationLinker::prefetchTitles()`），
-     * 不在這裡等網路。
-     *
-     * @param  array<string, string>  $citationTitles  網址 => 被引用那一頁的官方標題
-     *
-     * @throws ValidationException 標題行尾的 `{#id}` 重複或太長（422，文件的變更連同其他寫入一起回滾）
-     */
-    private function syncArticleContent(Documentation $documentation, array $citationTitles): void
-    {
-        if (! ($documentation->wasRecentlyCreated || $documentation->wasChanged(['body', 'type'])) || ! $documentation->isArticle()) {
-            return;
-        }
-
-        try {
-            $this->unitSync->sync($documentation);
-        } catch (InvalidArgumentException $e) {
-            throw ValidationException::withMessages(['body' => [$e->getMessage()]]);
-        }
-
-        $this->citationLinker->sync($documentation, 1, $citationTitles);
     }
 }

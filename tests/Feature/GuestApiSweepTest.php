@@ -152,6 +152,10 @@ class GuestApiSweepTest extends TestCase
             // 文章：可能還在文件表，也可能已經改成作品
             'GET api/articles' => self::publicRead('草稿與不公開的文章只給登入的人看。'),
             'GET api/articles/{article}' => self::publicRead('草稿與不公開的文章對訪客等同不存在。'),
+            'POST api/articles' => self::auth(),
+            'PUT api/articles/{article}' => self::auth(),
+            'PATCH api/articles/{article}' => self::auth(),
+            'DELETE api/articles/{article}' => self::auth(),
 
             // 技術
             'GET api/techniques' => self::publicRead(),
