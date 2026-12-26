@@ -53,10 +53,10 @@ class VocabularyColumnsHiddenTest extends TestCase
     ];
 
     /** 沒登入回 401 的 GET 路由。 */
-    private const SIGNED_IN_ONLY = ['api/user', 'api/article-sources'];
+    private const SIGNED_IN_ONLY = ['api/user', 'api/article-sources', 'api/techniques/{technique}/links', 'api/techniques/{technique}/merge-preview'];
 
-    /** `TechniqueResource` 給的 key（沒有 pivot、沒有載入關聯時）。 */
-    private const TECHNIQUE_KEYS = ['id', 'type', 'title', 'version', 'note', 'deprecated', 'deprecated_at', 'replaced_by_id', 'created_at', 'updated_at', 'scope'];
+    /** 技術清單每一筆的 key：`TechniqueResource` 沒有 pivot、沒有載入關聯時給的，加上清單才有的兩個計數。 */
+    private const TECHNIQUE_KEYS = ['id', 'type', 'title', 'version', 'note', 'deprecated', 'deprecated_at', 'replaced_by_id', 'created_at', 'updated_at', 'implementations_count', 'articles_count', 'scope'];
 
     /** `/api/graph` 節點的 key，跟 `GraphController::index()` 的 `#[Response]` 一致。 */
     private const GRAPH_NODE_KEYS = ['id', 'type', 'label', 'created_at', 'added_at', 'updated_at', 'subtype', 'url', 'active', 'deprecated', 'replaced_by', 'x', 'y'];
@@ -220,6 +220,8 @@ class VocabularyColumnsHiddenTest extends TestCase
             'api/documentations/{documentation}' => "/api/documentations/{$this->documentation->id}",
             'api/techniques' => '/api/techniques',
             'api/techniques/{technique}' => "/api/techniques/{$this->technique->id}",
+            'api/techniques/{technique}/links' => "/api/techniques/{$this->technique->id}/links",
+            'api/techniques/{technique}/merge-preview' => "/api/techniques/{$this->technique->id}/merge-preview?replaced_by_id={$this->concept->id}",
             'api/implementations' => '/api/implementations',
             'api/implementations/{implementation}' => "/api/implementations/{$this->implementation->id}",
             'api/graph' => '/api/graph',

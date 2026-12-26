@@ -147,6 +147,8 @@ class GuestApiSweepTest extends TestCase
             'PATCH api/techniques/{technique}' => self::auth(),
             'DELETE api/techniques/{technique}' => self::auth(),
             'PATCH api/techniques/{technique}/deprecation' => self::auth('停用、合併與取消停用，沒登入一律 401。'),
+            'GET api/techniques/{technique}/links' => self::auth('完整的連結清單，含草稿與不公開的專案，只給登入的人看。'),
+            'GET api/techniques/{technique}/merge-preview' => self::auth('合併前的預覽，列出的連結含草稿與不公開的專案，只給登入的人看。'),
             'PUT api/techniques/{technique}/broader/{broader}' => self::auth('新增技術之間的上下位，沒登入一律 401。'),
             'DELETE api/techniques/{technique}/broader/{broader}' => self::auth('刪除技術之間的上下位，沒登入一律 401。'),
             'PUT api/techniques/{technique}/related/{related}' => self::auth('標記兩個技術相關，沒登入一律 401。'),

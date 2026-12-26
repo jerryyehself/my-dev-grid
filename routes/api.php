@@ -99,6 +99,10 @@ Route::middleware('auth:sanctum')->group(function () {
     // 技術的停用、合併與取消停用。多一段 /deprecation，不會跟下面 apiResources 的 /techniques/{technique} 打架。
     Route::patch('techniques/{technique}/deprecation', [TechniqueController::class, 'deprecate']);
 
+    // 技術管理畫面用的讀取：完整的連結清單（含草稿與不公開的專案），以及合併前的預覽。只給登入的人。
+    Route::get('techniques/{technique}/links', [TechniqueController::class, 'links']);
+    Route::get('techniques/{technique}/merge-preview', [TechniqueController::class, 'mergePreview']);
+
     // 技術之間的上下位與相關。上下位只存「下位 broader 上位」一個方向，narrower 是反著讀的名稱，沒有另外的端點。
     // 路徑比 apiResources 的 /techniques/{technique} 長，不會打架。
     Route::put('techniques/{technique}/broader/{broader}', [TechniqueSemanticRelationController::class, 'addBroader']);

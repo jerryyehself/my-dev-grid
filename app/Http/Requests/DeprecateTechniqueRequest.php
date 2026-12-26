@@ -29,7 +29,7 @@ class DeprecateTechniqueRequest extends FormRequest
         return [
             /** true 標為停用，false 取消停用。 */
             'deprecated' => 'required|boolean',
-            /** 停用後改用的技術 id，可留空（只停用、不取代）。有填時把這個技術合併進去：連結搬過去，舊名變成它的隱藏別名。不能是自己或已停用的技術。取消停用時不能帶。 */
+            /** 停用後改用的技術 id，可留空（只停用、不取代）。有填時把這個技術合併進去：連結搬過去，舊名變成它的隱藏別名。不能是自己、已停用的技術，或同一個技術的其他版本。取消停用時不能帶。 */
             'replaced_by_id' => [
                 Rule::prohibitedIf(fn () => ! $this->boolean('deprecated')),
                 'nullable',

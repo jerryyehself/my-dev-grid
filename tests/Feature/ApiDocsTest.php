@@ -80,6 +80,7 @@ class ApiDocsTest extends TestCase
             '/relations', '/relations/{relation}', '/relations/{relation}/edges',
             '/documentations', '/documentations/{documentation}',
             '/techniques', '/techniques/{technique}',
+            '/techniques/{technique}/links', '/techniques/{technique}/merge-preview',
             '/techniques/{technique}/broader/{broader}', '/techniques/{technique}/related/{related}',
             '/implementations', '/implementations/{implementation}',
             '/graph', '/graph/path',
@@ -164,6 +165,26 @@ class ApiDocsTest extends TestCase
         }
         $this->assertArrayHasKey('404', $paths['/techniques/{technique}/broader/{broader}']['delete']['responses']);
         $this->assertArrayHasKey('422', $paths['/techniques/{technique}/broader/{broader}']['put']['responses']);
+    }
+
+    #[TestDox('技術的連結清單與合併預覽在文件中有欄位說明')]
+    public function test_hand_built_technique_link_responses_are_described()
+    {
+        $paths = $this->document()['paths'];
+        $link = ['id', 'source', 'kind', 'subject_type', 'subject_id', 'subject_title', 'object_type', 'object_id', 'object_title', 'relation_id', 'predicate', 'manually_set_at'];
+
+        $links = $paths['/techniques/{technique}/links']['get']['responses']['200']['content']['application/json']['schema'];
+        $this->assertSame([...$link, 'skipped_in_reads', 'covered_by_versions'], array_keys($links['properties']['data']['items']['properties']));
+
+        $operation = $paths['/techniques/{technique}/merge-preview']['get'];
+        $preview = $operation['responses']['200']['content']['application/json']['schema']['properties']['data']['properties'];
+        $this->assertSame(['can_merge', 'moved', 'removed', 'conflicts'], array_keys($preview));
+        $this->assertSame([...$link, 'end_deleted', 'after'], array_keys($preview['moved']['items']['properties']));
+        $this->assertSame([...$link, 'end_deleted', 'reason'], array_keys($preview['removed']['items']['properties']));
+        $this->assertSame(['reason', 'message', 'link', 'existing_links'], array_keys($preview['conflicts']['items']['properties']));
+        $this->assertArrayHasKey('422', $operation['responses']);
+        $query = collect($operation['parameters'])->firstWhere('in', 'query');
+        $this->assertSame(['replaced_by_id', true, 'integer'], [$query['name'], $query['required'], $query['schema']['type']]);
     }
 
     #[TestDox('文章匯入清單與匯入結果在文件中有欄位說明')]

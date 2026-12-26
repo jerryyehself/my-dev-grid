@@ -37,6 +37,10 @@ class TechniqueResource extends JsonResource
                 isset($this->pivot) && array_key_exists('manually_set_at', $this->pivot->getAttributes()) && User::viewerIsSignedIn(),
                 fn () => $this->pivot->manually_set_at === null ? null : Carbon::parse($this->pivot->manually_set_at)->format('Y-m-d H:i:s'),
             ),
+            /** 連到這個技術的實作有幾條連結，只有技術清單會附上。含單一技術的 `implementations` 因為已連到某個版本而略過的。未登入時不含設為不公開的實作。 */
+            'implementations_count' => $this->whenCounted('implementations'),
+            /** 連到這個技術的文章有幾條連結（分類是 `post` 的文件，不含官方文件等其他分類），只有技術清單會附上。未登入時不含草稿。 */
+            'articles_count' => $this->whenCounted('articles'),
             'scope' => new ScopeResource($this->whenLoaded('scope')),
             'documentations' => DocumentationResource::collection($this->whenLoaded('documentations')),
             'implementations' => ImplementationResource::collection($this->whenLoaded('implementations')),
