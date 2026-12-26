@@ -124,7 +124,8 @@ class SyncArticleCitations extends Command
 
     /**
      * 引文建的文件（`citation_key` 有值、沒刪除）、其中已發布的，以及引用邊，都用識別字串表示，前後相減就是這次的變動。
-     * 引用邊兩種存法的都算，含沿改用解析到引用述詞的舊述詞；述詞找不到時沒有邊可數。
+     * 引用邊兩種存法的都算，含沿改用解析到引用述詞的舊述詞；述詞找不到時沒有邊可數。只算這支指令會跑的文章的：
+     * 文章搬成作品之後，舊的那一列只是軟刪除，邊還留著，一起算同一條引用會變成兩條。
      *
      * @return array{documents: list<string>, published: list<string>, edges: list<string>}
      */
@@ -134,8 +135,8 @@ class SyncArticleCitations extends Command
 
         $edges = [];
         foreach ([
-            [ArticleCitationLinker::PREDICATE, EntityRelation::where('entity_type', 'documentation')],
-            [ArticleCitationLinker::WORK_PREDICATE, DocumentationImplementationLink::query()],
+            [ArticleCitationLinker::PREDICATE, EntityRelation::where('entity_type', 'documentation')->whereIn('subject_id', Documentation::articles()->select('id'))],
+            [ArticleCitationLinker::WORK_PREDICATE, DocumentationImplementationLink::whereIn('implementation_id', Implementation::articles()->select('id'))],
         ] as [$predicate, $query]) {
             $relation = Relation::resolveByName($predicate);
             $rows = $relation === null ? [] : $query->whereIn('relation_id', Relation::idsResolvingTo($relation->id))->pluck('id');
