@@ -21,7 +21,7 @@ use Illuminate\Support\Facades\DB;
  */
 final class TechniqueLinks
 {
-    /** 另一端的種類，也是輸出的順序。文章與其他文件（官方文件等）分開，因為管理畫面分開列。 */
+    /** 另一端的種類，也是輸出的順序。文章不管存成文件或作品都是 `article`，跟其他文件（官方文件等）、專案分開，因為管理畫面分開列。 */
     private const KINDS = ['implementation', 'article', 'documentation', 'technique'];
 
     /** 連結表 => [主詞的型別, 主詞的欄位, 受詞的型別, 受詞的欄位] */
@@ -94,7 +94,7 @@ final class TechniqueLinks
             'technique' => Technique::withTrashed()->findMany(array_unique($ids['technique']), ['id', 'title', 'version', 'deleted_at'])->keyBy('id'),
             // 不選 body：文章內文很長，這裡只要名稱與分類
             'documentation' => Documentation::withTrashed()->findMany(array_unique($ids['documentation']), ['id', 'title', 'type', 'deleted_at'])->keyBy('id'),
-            'implementation' => Implementation::withTrashed()->findMany(array_unique($ids['implementation']), ['id', 'title', 'deleted_at'])->keyBy('id'),
+            'implementation' => Implementation::withTrashed()->select(['id', 'title', 'deleted_at'])->withArticleFlag()->findMany(array_unique($ids['implementation']))->keyBy('id'),
         ];
         $predicates = Relation::withTrashed()->pluck('name', 'id');
         $articleType = Documentation::articleTypeId();
@@ -111,7 +111,7 @@ final class TechniqueLinks
                     'id' => (int) $row['id'],
                     'source' => $table,
                     'kind' => match ($table) {
-                        'technique_implementation' => 'implementation',
+                        'technique_implementation' => $object?->isArticle() ? 'article' : 'implementation',
                         'documentation_technique' => $articleType !== null && (int) $subject?->type === $articleType ? 'article' : 'documentation',
                         default => 'technique',
                     },

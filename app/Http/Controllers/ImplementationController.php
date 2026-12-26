@@ -19,7 +19,7 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '列出實作',
-        description: '回傳所有實作，依標題排序，每筆含所屬分類與關聯的技術。同一個實作同時關聯某個不分版本的技術與它的版本（例如 Vue 與 Vue 3）時，只列版本那一筆。可用 `type` 查詢參數依類型篩選，`type` 不是整數時回 422。未登入時不含設為不公開的實作。',
+        description: '回傳所有實作，依標題排序，每筆含所屬分類與關聯的技術。同一個實作同時關聯某個不分版本的技術與它的版本（例如 Vue 與 Vue 3）時，只列版本那一筆；改存成作品的文章除外，兩筆都列。可用 `type` 查詢參數依類型篩選，`type` 不是整數時回 422。未登入時不含設為不公開的實作。',
     )]
     public function index(IndexImplementationRequest $request)
     {
@@ -67,7 +67,7 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '取得實作',
-        description: '回傳單一實作，含所屬分類、關聯的技術（同時關聯某個不分版本的技術與它的版本時，只列版本那一筆），以及關聯的文件（未登入時不含草稿）。設為不公開的實作對未登入的人等同不存在，回 404。',
+        description: '回傳單一實作，含所屬分類、關聯的技術（同時關聯某個不分版本的技術與它的版本時，只列版本那一筆；改存成作品的文章除外，兩筆都列），以及關聯的文件（未登入時不含草稿）。設為不公開的實作對未登入的人等同不存在，回 404。',
     )]
     public function show(Implementation $implementation)
     {
