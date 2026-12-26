@@ -235,6 +235,7 @@ class MoveArticlesFromDocumentationsToImplementationsMigrationTest extends TestC
 
         yield '用別的述詞連到技術' => [fn (self $test) => DB::table('documentation_technique')->insert(['documentation_id' => 14, 'technique_id' => 9002, 'relation_id' => $test->predicates['specs']]), '有 about 以外的連結，沒有對應的新述詞，文章：14'];
         yield '用別的述詞連到專案' => [fn (self $test) => DB::table('documentation_implementation')->insert(['documentation_id' => 14, 'implementation_id' => 3, 'relation_id' => $test->predicates['isBasisFor']]), '有 aboutProject、influences 以外的連結，沒有對應的新述詞，文章：14'];
+        yield '用搬過去才用的述詞連到專案' => [fn (self $test) => DB::table('documentation_implementation')->insert(['documentation_id' => 14, 'implementation_id' => 3, 'relation_id' => $test->predicates['documentReferencedBy']]), '有 aboutProject、influences 以外的連結，沒有對應的新述詞，文章：14'];
         yield '用別的述詞連到文件' => [fn (self $test) => $test->insertEntityRelation('documentation', 14, 170, 'isReferencedBy'), '有 references 以外的連結，沒有對應的新述詞，文章：14'];
         yield '已刪除的文章用別的述詞' => [fn (self $test) => DB::table('documentation_technique')->insert(['documentation_id' => 7, 'technique_id' => 9002, 'relation_id' => $test->predicates['specs']]), '沒有對應的新述詞，文章：7'];
         yield '引用的文件已經不在' => [fn (self $test) => $test->insertEntityRelation('documentation', 7, 99999, 'references'), '引用的文件已經不在，文章：7'];
