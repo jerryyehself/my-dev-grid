@@ -103,13 +103,15 @@ migration 跑完到新版上線之間，舊版程式還在用新的資料庫結�
 
 手動跑 `ArticleSeeder` 會把同名文章的內文與日期蓋回附帶的原稿、草稿改回已發布，不重切段落單位、不重讀來源節；已刪除的不復活。部署不跑它。
 
-**技術改名**：站內規則是以程式的對照表為基準，所以要一起改，不要只改資料列。
+**技術改名**：資料列與程式的對照表要在同一次上線一起改，不要只改一邊。
 
 - `SaveReposDataService` 的 `AUTHORITY`、`FRAMEWORK_BASE_LANGUAGE`、`OFFICIAL_DOCS`（後兩張用技術名稱查，要加上新名的鍵）。
 - `config/package_technologies.php`。
+- `PackageTechniqueMap::VERSIONED_TECHNIQUES`（有分版本的技術，用小寫名稱比對）：漏改的話，專案會連到沒有版本的那一筆，而且不會報錯。
 - `TechniqueSeeder`：它用名稱找預設節點，沒改會用舊名再建一筆。
 - `techniques`（含各版本）與 `res_labels`（舊名寫成別名，每個版本各一筆）。
 - 文章原稿的 `about_techniques`：匯入只比對顯示名稱、不讀別名（`ArticleAboutLinker`）。
+- 前端 repo 的 `src/features/projects/projectTechIcons.ts`：用名稱找圖示，漏改的話圖示會不見。
 
 ### 目前在用的述詞
 
