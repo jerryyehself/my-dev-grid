@@ -48,12 +48,16 @@ class Relation extends Model
      *
      * `references` 是文章引文要寫的：文章 references 它來源節列的單頁（見 `ArticleCitationLinker`）。
      *
+     * `techniqueDiscussedBy`、`discussesProject`、`documentReferencedBy`、`referencesWork` 是文章當成
+     * 作品時匯入要寫的（還沒有程式在寫），列的是連線實際存的那個方向；反向由 isUsedByProgram() 一併算進去。
+     * `influencesProject` 由後台手動連，不在這裡。
+     *
      * 這幾條可以棄用；棄用後程式改用它的改用對象（見 resolveByName()），所以棄用時一定要指定
      * 改用對象（見 isUsedByProgram()）。新增依名稱取用的述詞時要加進這裡。
      *
      * @var list<string>
      */
-    public const SYSTEM_PREDICATES = ['usedBy', 'subjectOfProject', 'requires', 'specs', 'isVersionOf', 'about', 'aboutProject', 'isBasisFor', 'references'];
+    public const SYSTEM_PREDICATES = ['usedBy', 'subjectOfProject', 'requires', 'specs', 'isVersionOf', 'about', 'aboutProject', 'isBasisFor', 'references', 'techniqueDiscussedBy', 'discussesProject', 'documentReferencedBy', 'referencesWork'];
 
     /** resolveByName() 沿「改用」往下找的步數上限。正常資料不會有環（見 ReplacementIsCompatible），這是防直接改資料庫的情況。 */
     private const MAX_REPLACEMENT_HOPS = 10;
