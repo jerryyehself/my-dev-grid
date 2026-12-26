@@ -64,6 +64,36 @@ class Implementation extends Model
         return $query->where($query->qualifyColumn('is_visible'), false);
     }
 
+    /**
+     * 只留文章：有文章內容（`article_contents`）的作品。
+     *
+     * 不看分類是不是 `work`：同一個分類底下以後會有別種作品（演講、簡報），只看分類分不出來。
+     */
+    public function scopeArticles(Builder $query): Builder
+    {
+        return $query->whereHas('articleContent');
+    }
+
+    /** 文章以外的實作（專案等）。專案數、技術底下的專案清單都用這個，文章才不會被當成專案。 */
+    public function scopeExceptArticles(Builder $query): Builder
+    {
+        return $query->whereDoesntHave('articleContent');
+    }
+
+    /** 一次查好每一筆是不是文章（`article_content_exists`），逐筆呼叫 `isArticle()` 就不用再查；不載入內文。 */
+    public function scopeWithArticleFlag(Builder $query): Builder
+    {
+        return $query->withExists('articleContent');
+    }
+
+    /** 是不是文章，條件跟 `scopeArticles()` 一致。一次判斷很多筆時，查詢要先加 `withArticleFlag()`。 */
+    public function isArticle(): bool
+    {
+        return (bool) (array_key_exists('article_content_exists', $this->attributes)
+            ? $this->attributes['article_content_exists']
+            : $this->articleContent()->exists());
+    }
+
     public function scope()
     {
         return $this->belongsTo(Scope::class, 'type');

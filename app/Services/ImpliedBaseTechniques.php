@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\ArticleContent;
 use App\Models\EntityRelation;
 use App\Models\Implementation;
 use App\Models\Relation;
@@ -14,6 +15,8 @@ use Illuminate\Support\Collection;
  *
  * 同一個專案同時連到沒有版本的技術（Vue）和它的版本（Vue 3，`Vue 3 isVersionOf Vue`）時，只輸出版本那一條：
  * 用哪一版已經知道了，沒有版本的那一條從 `isVersionOf` 推得出來。只看兩端有沒有連到，不看兩條邊各是什麼述詞。
+ * 文章不套用：這條規則說的是專案用了哪一版，文章談到 Vue 又談到 Vue 3 是兩件事。文章存在 `documentations` 時本來就
+ * 兩條都輸出，改存成作品（`Implementation::isArticle()`）之後也一樣。
  * 只影響讀取的輸出，資料庫的列照舊。圖譜、最短路徑、首頁版面與實作、技術的讀取端點都用這一份規則；
  * 寫入端點的回應，以及管理資料用的述詞的邊清單（`RelationEdgeQuery`）與技術的連結清單（`TechniqueLinks`，另外標出
  * 哪幾條會被略過），照樣列出資料庫裡的每一條。
@@ -22,8 +25,11 @@ use Illuminate\Support\Collection;
  */
 final class ImpliedBaseTechniques
 {
-    /** @param  array<int, list<int>>  $basesByVersion  版本的技術 id => 它是哪些沒有版本之技術的版本 */
-    private function __construct(private readonly array $basesByVersion) {}
+    /**
+     * @param  array<int, list<int>>  $basesByVersion  版本的技術 id => 它是哪些沒有版本之技術的版本
+     * @param  array<int, true>  $articleIds  以文章（實作）的 id 為 key
+     */
+    private function __construct(private readonly array $basesByVersion, private readonly array $articleIds = []) {}
 
     public static function fromDatabase(): self
     {
@@ -54,7 +60,8 @@ final class ImpliedBaseTechniques
             }
         }
 
-        return new self($basesByVersion);
+        // 沒有版本關係就沒有東西要拿掉，不用查文章
+        return new self($basesByVersion, $basesByVersion === [] ? [] : array_fill_keys(ArticleContent::pluck('implementation_id')->all(), true));
     }
 
     /**
@@ -67,7 +74,8 @@ final class ImpliedBaseTechniques
      */
     public function withoutImpliedLinks(Collection $links): Collection
     {
-        $implied = $links->groupBy('implementation_id')
+        $implied = $links->reject(fn (object $link) => isset($this->articleIds[$link->implementation_id]))
+            ->groupBy('implementation_id')
             ->map(fn (Collection $rows) => $this->among($rows->pluck('technique_id')));
 
         return $links
@@ -78,6 +86,10 @@ final class ImpliedBaseTechniques
     /** 把專案已載入的 `techniques` 換成過濾後的清單。只改記憶體裡的這一份，給讀取端點輸出用。 */
     public function applyToImplementation(Implementation $implementation): void
     {
+        if (isset($this->articleIds[$implementation->id])) {
+            return;
+        }
+
         $implied = $this->among($implementation->techniques->modelKeys());
 
         $implementation->setRelation(
@@ -118,6 +130,9 @@ final class ImpliedBaseTechniques
         $links = TechniqueImplementationLink::whereIn('technique_id', $versionIds)->distinct()->orderBy('technique_id')
             ->get(['implementation_id', 'technique_id']);
         foreach ($links as $link) {
+            if (isset($this->articleIds[$link->implementation_id])) {
+                continue;
+            }
             $versions[(int) $link->implementation_id][] = (int) $link->technique_id;
         }
 
