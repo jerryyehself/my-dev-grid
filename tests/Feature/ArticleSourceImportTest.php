@@ -14,6 +14,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -1159,6 +1160,27 @@ class ArticleSourceImportTest extends TestCase
 
         $this->import([$this->item('first-post', $content, 'create')], $commit)->assertUnauthorized();
 
+        Http::assertNothingSent();
+        $this->assertSame(0, $this->articleCount());
+    }
+
+    #[TestDox('授權規則不放行時，列清單與匯入都回 403，不打 GitHub，什麼都不寫')]
+    public function test_listing_and_import_ask_the_policy(): void
+    {
+        $content = self::article('first-post', '第一篇文章');
+        $commit = $this->publishSourceFiles(['first.md' => $content]);
+        $this->actingAsOwner();
+        $asked = [];
+        Gate::before(function ($user, string $ability, array $arguments) use (&$asked) {
+            $asked[] = [$ability, ...$arguments];
+
+            return false;
+        });
+
+        $this->getJson('/api/article-sources')->assertForbidden();
+        $this->import([$this->item('first-post', $content, 'create')], $commit)->assertForbidden();
+
+        $this->assertSame([['import', Implementation::class], ['import', Implementation::class]], $asked);
         Http::assertNothingSent();
         $this->assertSame(0, $this->articleCount());
     }
