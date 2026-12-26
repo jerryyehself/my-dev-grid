@@ -381,6 +381,32 @@ class ArticleReadTest extends TestCase
         $this->assertEqualsCanonicalizing([23, 24, 25, 26, 27, 28, 29, 30, 31, 33], $this->read('/api/articles')->json('data.*.id'));
     }
 
+    #[TestDox('兩張表都有文章時合起來照標題排，順序跟只有一張表時一樣')]
+    public function test_the_list_is_sorted_by_title_across_both_tables(): void
+    {
+        // 大小寫、像數字的字串、全形字：PHP 與資料庫排出來的順序可能不同
+        $titles = [12 => '10', 13 => '9', 14 => 'b', 15 => 'A', 16 => 'a', 17 => 'B', 18 => '文章', 19 => 'ａ', 20 => '-z', 21 => 'É', 22 => '乙'];
+        foreach ($titles as $id => $title) {
+            Documentation::findOrFail($id)->update(['title' => $title]);
+        }
+        $this->actingAsOwner();
+        $sorted = $this->read('/api/articles')->json('data.*.title');
+        $this->assertCount(11, $sorted);
+
+        $this->moveArticles();
+        $this->assertSame($sorted, $this->read('/api/articles')->json('data.*.title'));
+
+        // 一半是作品，另一半換成文件表裡的文章（用對照表以外的編號，不然會被當成同一篇）
+        foreach ([12, 14, 16, 18, 20, 22] as $id) {
+            DB::table('implementations')->where('id', self::IDS[$id])->update(['deleted_at' => now()]);
+            Documentation::factory()->create(['id' => 100000 + $id, 'type' => Documentation::articleTypeId(), 'title' => $titles[$id]]);
+        }
+        $mixed = $this->read('/api/articles');
+        $this->assertSame($sorted, $mixed->json('data.*.title'));
+        $this->assertEqualsCanonicalizing([100012, 100014, 100016, 100018, 100020, 100022, 24, 26, 28, 30, 32], $mixed->json('data.*.id'));
+        $this->assertTrue(array_is_list($mixed->json('data')));
+    }
+
     #[TestDox('清單讀到一半剛好搬家，仍然是完整的 10 篇')]
     public function test_a_list_request_that_straddles_the_move_is_not_empty(): void
     {

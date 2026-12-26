@@ -7,6 +7,7 @@ use App\Models\Implementation;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * 讀文章，不管它現在存在哪一張表：還沒搬的是 `documentations` 裡的文章（`Documentation::isArticle()`），
@@ -21,7 +22,7 @@ final class ArticleReader
      * 這次請求看得到的文章，依標題排序。
      *
      * 先讀文件表、再讀作品表：剛好跨過搬家那一刻的請求，反過來讀會兩邊都是空的。照這個順序最多是同一篇讀到兩次，
-     * 留作品那一筆。搬家是一次全部搬完，所以平常只有一邊有資料，順序就是資料庫排好的標題順序，不在這裡重排。
+     * 留作品那一筆。只有一邊有資料時，順序就是資料庫排好的標題順序；兩邊都有（搬完之後又新增了文件裡的文章）才合起來重排。
      *
      * @return Collection<int, Documentation|Implementation>
      */
@@ -33,10 +34,33 @@ final class ArticleReader
         // 編號相同也算同一篇，跟 find() 一樣以作品為準
         $moved = $works->keyBy('id');
 
-        return $documentations
-            ->reject(fn (Documentation $documentation) => $moved->hasAny(array_filter([$documentation->id, ArticleIdMap::counterpart($documentation->id)])))
-            ->concat($works)
-            ->values();
+        $remaining = $documentations
+            ->reject(fn (Documentation $documentation) => $moved->hasAny(array_filter([$documentation->id, ArticleIdMap::counterpart($documentation->id)])));
+        $articles = $remaining->concat($works);
+
+        return $remaining->isEmpty() || $works->isEmpty() ? $articles->values() : $this->sortByTitle($articles);
+    }
+
+    /**
+     * 兩張表的文章依標題合排。交給資料庫排，不在 PHP 排：正式環境的 PostgreSQL 照語系排序，跟 PHP 比對字串的順序
+     * 不同，只有一張表有文章時的順序就會跟兩張表都有時對不起來。
+     *
+     * @param  Collection<int, Documentation|Implementation>  $articles  編號不重複
+     * @return Collection<int, Documentation|Implementation>
+     */
+    private function sortByTitle(Collection $articles): Collection
+    {
+        [$documentations, $works] = $articles->partition(fn (Documentation|Implementation $article) => $article instanceof Documentation);
+        $titles = fn (string $table, Collection $rows) => DB::table($table)->select(['id', 'title'])->whereIn('id', $rows->pluck('id'));
+
+        $byId = $articles->keyBy('id');
+
+        return DB::query()
+            ->fromSub($titles('documentations', $documentations)->unionAll($titles('implementations', $works)), 'articles')
+            ->orderBy('title')
+            ->orderBy('id')
+            ->pluck('id')
+            ->map(fn (int $id) => $byId[$id]);
     }
 
     /**
