@@ -32,6 +32,8 @@ class ImplementationArticleContentTest extends TestCase
     private const SKIPPED = [
         'api/article-sources' => '會去讀 GitHub，內容來自文章來源 repo，不讀作品',
         'api/user' => '只回登入者自己的資料',
+        'api/articles' => '專門輸出文章內容的端點，由 ArticleReadTest 測',
+        'api/articles/{article}' => '同上',
     ];
 
     /** 看作品是不是文章的 GET 路由：加上內容後，回應本來就該變。 */
