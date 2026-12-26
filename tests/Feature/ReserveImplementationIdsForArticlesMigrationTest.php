@@ -37,9 +37,6 @@ class ReserveImplementationIdsForArticlesMigrationTest extends TestCase
 
     private int $projectType;
 
-    /** @var array{0: int, 1: bool}|null PostgreSQL 流水號原本的 last_value、is_called */
-    private ?array $originalSequence = null;
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -48,20 +45,14 @@ class ReserveImplementationIdsForArticlesMigrationTest extends TestCase
         $this->projectType = Scope::where('name', 'project')->value('id');
 
         if ($this->onPostgres()) {
-            $row = DB::selectOne('SELECT last_value, is_called FROM implementations_id_seq');
-            $this->originalSequence = [(int) $row->last_value, (bool) $row->is_called];
-        }
-    }
-
-    protected function tearDown(): void
-    {
-        if ($this->originalSequence !== null) {
-            DB::statement(
+            $original = DB::selectOne('SELECT last_value, is_called FROM implementations_id_seq');
+            // 不寫在 tearDown()：這個 callback 排在 RefreshDatabase 的 rollback 之後，測試中途 SQL 出錯、transaction
+            // 已經中止時也放得回去，不會因為丟例外而留著沒結束的 transaction 卡住下一個測試
+            $this->beforeApplicationDestroyed(fn () => DB::statement(
                 "SELECT setval('implementations_id_seq', ?, CAST(? AS boolean))",
-                [$this->originalSequence[0], $this->originalSequence[1] ? 'true' : 'false'],
-            );
+                [$original->last_value, $original->is_called ? 'true' : 'false'],
+            ));
         }
-        parent::tearDown();
     }
 
     private function onPostgres(): bool
