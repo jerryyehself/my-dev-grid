@@ -40,13 +40,16 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
     {
         $before = $this->snapshot();
 
+        // 不在 try 裡呼叫 fail()：它丟的也是 RuntimeException，會被下面接住，沒停下來也變成通過
+        $message = null;
         try {
             $this->reverseMigration()->up();
-            $this->fail("應該停下來：{$case} {$expected}");
         } catch (RuntimeException $e) {
-            $this->assertStringContainsString($expected, $e->getMessage(), $case);
+            $message = $e->getMessage();
         }
 
+        $this->assertNotNull($message, "應該停下來：{$case} {$expected}");
+        $this->assertStringContainsString($expected, $message, $case);
         $this->assertSame($before, $this->snapshot(), $case);
     }
 
