@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Scope;
 use App\Services\ArticleSourceService;
 use Closure;
@@ -10,6 +11,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -897,6 +899,90 @@ class ArticleSourceImportTest extends TestCase
         Http::assertNothingSent();
     }
 
+    #[TestDox('兩項各用一個欄位名稱連到同一篇文章時也回 422，什麼都不寫')]
+    public function test_two_links_to_the_same_article_by_different_fields_are_rejected(): void
+    {
+        $a = self::article('first-link', '甲');
+        $b = self::article('second-link', '乙');
+        $commit = $this->publishSourceFiles(['a.md' => $a, 'b.md' => $b]);
+        $documentation = Documentation::factory()->create(['type' => $this->post->id, 'body' => "站上的版本。\n"]);
+        $this->actingAsOwner();
+
+        foreach ([['documentation_id', 'article_id'], ['article_id', 'documentation_id']] as [$first, $second]) {
+            $response = $this->import([
+                $this->item('first-link', $a, 'link', [$first => $documentation->id]),
+                $this->item('second-link', $b, 'link', [$second => $documentation->id]),
+            ], $commit)->assertUnprocessable();
+
+            $this->assertSame(["items.1.{$second}"], array_keys($response->json('errors')));
+            $this->assertNull($documentation->refresh()->source_key);
+        }
+    }
+
+    #[TestDox('連結可以用 article_id 指定文章，結果跟用 documentation_id 相同')]
+    public function test_link_accepts_article_id(): void
+    {
+        $content = self::article('legacy', '來源標題');
+        $commit = $this->publishSourceFiles(['legacy.md' => $content]);
+        $this->actingAsOwner();
+
+        $results = [];
+        foreach (['documentation_id', 'article_id'] as $field) {
+            $documentation = Documentation::factory()->create(['type' => $this->post->id, 'title' => '站上標題', 'body' => "站上的版本。\n", 'status' => 1, 'creation_date' => '2026-01-01']);
+            $result = $this->import([$this->item('legacy', $content, 'link', [$field => $documentation->id])], $commit)->assertOk()->json('data.0');
+
+            $this->assertSame([$documentation->id, $documentation->id], [$result['documentation_id'], $result['article_id']]);
+            $row = $documentation->refresh()->only([...self::SOURCE_COLUMNS, 'title', 'body', 'status']);
+            $this->assertSame('legacy', $row['source_key']);
+            $results[] = [Arr::except($result, ['documentation_id', 'article_id']), Arr::except($row, 'source_imported_at')];
+            $documentation->forceDelete();
+        }
+
+        $this->assertSame($results[0], $results[1]);
+    }
+
+    #[TestDox('article_id 指到的不是文章目前的編號時回 422，錯誤報在 article_id，什麼都不寫')]
+    public function test_link_by_article_id_only_reaches_articles(): void
+    {
+        $content = self::article('legacy', '來源標題');
+        $commit = $this->publishSourceFiles(['legacy.md' => $content]);
+        // 編號自己給：文章 14 的另一個編號 25 是專案，26 是參考資料
+        $article = Documentation::factory()->create(['id' => 14, 'type' => $this->post->id]);
+        Implementation::factory()->create(['id' => 25]);
+        $reference = Documentation::factory()->create(['id' => 26]);
+        $deleted = Documentation::factory()->create(['id' => 17, 'type' => $this->post->id]);
+        $deleted->delete();
+        $this->actingAsOwner();
+
+        foreach ([25, 26, 17, 28, 9999999] as $id) {
+            $response = $this->import([$this->item('legacy', $content, 'link', ['article_id' => $id])], $commit)->assertUnprocessable();
+            $this->assertSame(['items.0.article_id'], array_keys($response->json('errors')), "article_id {$id}");
+        }
+        $this->assertSame(0, Documentation::withTrashed()->whereNotNull('source_key')->count());
+
+        // documentation_id 照舊不看分類；連到的不是文章，所以沒有 article_id
+        $this->import([$this->item('legacy', $content, 'link', ['documentation_id' => $reference->id])], $commit)
+            ->assertOk()
+            ->assertJsonPath('data.0.documentation_id', $reference->id)
+            ->assertJsonPath('data.0.article_id', null);
+        $this->assertNull($article->refresh()->source_key);
+    }
+
+    #[TestDox('用 article_id 連到已經有其他來源的文章時回 409，錯誤報在 article_id')]
+    public function test_link_by_article_id_to_a_linked_article_is_a_conflict(): void
+    {
+        $present = self::article('present', '已連結');
+        $another = self::article('another', '另一篇');
+        $commit = $this->publishSourceFiles(['present.md' => $present, 'another.md' => $another]);
+        $this->actingAsOwner();
+        $id = $this->import([$this->item('present', $present, 'create')], $commit)->assertOk()->json('data.0.article_id');
+
+        $response = $this->import([$this->item('another', $another, 'link', ['article_id' => $id])], $commit)->assertConflict();
+
+        $this->assertSame(['items.0.article_id'], array_keys($response->json('errors')));
+        $this->assertSame('present', Documentation::findOrFail($id)->source_key);
+    }
+
     #[TestDox('站上已刪除、來源檔案也不在了的文章，清單上不會出現')]
     public function test_site_deleted_article_whose_file_is_gone_is_not_listed(): void
     {
@@ -974,6 +1060,16 @@ class ArticleSourceImportTest extends TestCase
         yield 'create 帶了 documentation_id' => [['commit_sha' => $sha, 'items' => [['documentation_id' => 1] + $item]], 'items.0.documentation_id'];
         yield 'documentation_id 不是整數' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'documentation_id' => 'abc'] + $item]], 'items.0.documentation_id'];
         yield 'documentation_id 超出 bigint' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'documentation_id' => '99999999999999999999'] + $item]], 'items.0.documentation_id'];
+        yield 'create 帶了 article_id' => [['commit_sha' => $sha, 'items' => [['article_id' => 1] + $item]], 'items.0.article_id'];
+        yield 'update 帶了 article_id' => [['commit_sha' => $sha, 'items' => [['action' => 'update', 'article_id' => 1] + $item]], 'items.0.article_id'];
+        yield 'article_id 不是整數' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => 'abc'] + $item]], 'items.0.article_id'];
+        yield 'article_id 是 0' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => 0] + $item]], 'items.0.article_id'];
+        yield 'article_id 是 null' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => null] + $item]], 'items.0.article_id'];
+        yield 'article_id 是 null，另外帶 documentation_id' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => null, 'documentation_id' => 1] + $item]], 'items.0.article_id'];
+        yield 'article_id 超出 bigint' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => '99999999999999999999'] + $item]], 'items.0.article_id'];
+        yield 'article_id 重複' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => 1] + $item, ['key' => 'k2', 'action' => 'link', 'article_id' => 1] + $item]], 'items.0.article_id'];
+        yield '兩種 id 都帶，值相同' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => 1, 'documentation_id' => 1] + $item]], 'items.0.article_id'];
+        yield '兩種 id 都帶，值不同' => [['commit_sha' => $sha, 'items' => [['action' => 'link', 'article_id' => 1, 'documentation_id' => 2] + $item]], 'items.0.article_id'];
         yield 'overwrite_site_edits 不是布林' => [['commit_sha' => $sha, 'items' => [['overwrite_site_edits' => 'yes'] + $item]], 'items.0.overwrite_site_edits'];
         $version = str_repeat('c', 64);
         foreach (['true' => true, '1' => 1, "'1'" => '1'] as $label => $overwrite) {

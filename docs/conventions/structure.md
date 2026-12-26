@@ -43,9 +43,7 @@
 public function store(StoreDocumentationRequest $request)
 {
     $this->authorize('create', Documentation::class);
-    $data = $request->validated();
-    $documentation = Documentation::create(Arr::except($data, ['techniques', 'implementations']));
-    // …syncPivot()…
+    $documentation = $this->writer->create($request->validated());
     return response()->json([
         'data' => new DocumentationResource($documentation->load([...])),
         'message' => 'Documentation created.',
@@ -53,7 +51,7 @@ public function store(StoreDocumentationRequest $request)
 }
 ```
 
-- 演算法、多步驟的資料處理、會被第二個地方用到的邏輯，都搬到 `app/Services/` 或 model。例子：述詞的邊怎麼查、怎麼分頁，寫在 `RelationEdgeQuery`，`RelationController::edges()` 只呼叫它。
+- 演算法、多步驟的資料處理、會被第二個地方用到的邏輯，都搬到 `app/Services/` 或 model。例子：述詞的邊怎麼查、怎麼分頁，寫在 `RelationEdgeQuery`，`RelationController::edges()` 只呼叫它；文件怎麼存、連帶同步什麼，寫在 `DocumentationWriter`，`DocumentationController` 與 `ArticleController` 共用。
 - 幾支 controller 共用的小段流程寫成 trait：`SyncsPivotRelations::syncPivot()`、`IssuesFrontendTokens`。
 
 ### 驗證放 FormRequest

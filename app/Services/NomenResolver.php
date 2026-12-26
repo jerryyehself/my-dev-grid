@@ -74,6 +74,8 @@ final class NomenResolver
     /**
      * GitHub 語言要撐起一條邊的證據門檻：至少這麼多位元組，而且（占這個 repo 的比例夠高，或其他 repo
      * 也過了下限）。數字依現有資料訂，日後要調改這裡。沒有位元組數（舊快照）時當成通過。
+     *
+     * 同步寫邊（`SaveReposDataService`）只用 MIN_LANGUAGE_BYTES 這個下限，不看比例。
      */
     public const MIN_LANGUAGE_BYTES = 1024;
 

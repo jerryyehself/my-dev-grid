@@ -129,6 +129,9 @@ class Scope extends Model
      * 計數若把它們算進去，訪客對得出「清單上少了幾個」。回應的欄位名仍是
      * `documentations_count`、`implementations_count`（`withCount` 的別名取關聯名）。登入後數全部。
      *
+     * 這裡數的是「哪一筆屬於哪個分類」，不看那一筆是不是文章：文章改存成作品後，分類從 `post` 換成 `work`，
+     * 算在 `work` 的 `implementations_count`，跟 `GET /implementations?type=` 列出來的一致，`project` 的數字不受影響。
+     *
      * @return array<int|string, string|Closure>
      */
     public static function detailCounts(): array

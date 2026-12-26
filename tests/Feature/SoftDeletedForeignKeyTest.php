@@ -32,6 +32,7 @@ class SoftDeletedForeignKeyTest extends TestCase
 
     private const MODELS = [
         'documentation' => Documentation::class,
+        'article' => Documentation::class,
         'technique' => Technique::class,
         'implementation' => Implementation::class,
     ];
@@ -39,6 +40,7 @@ class SoftDeletedForeignKeyTest extends TestCase
     /** 每種請求有哪些外鍵欄位（清單欄位以第 0 筆代表）。 */
     private const FOREIGN_KEYS = [
         'documentation' => ['type', 'techniques.0.id', 'techniques.0.relation_id', 'implementations.0.id', 'implementations.0.relation_id'],
+        'article' => ['type', 'techniques.0.id', 'techniques.0.relation_id', 'implementations.0.id', 'implementations.0.relation_id'],
         'technique' => ['type', 'documentations.0.id', 'documentations.0.relation_id', 'implementations.0.id', 'implementations.0.relation_id'],
         'implementation' => ['type', 'documentations.0.id', 'documentations.0.relation_id', 'techniques.0.id', 'techniques.0.relation_id'],
         'relation' => ['subject_id', 'object_id', 'reverse_id'],
@@ -50,9 +52,10 @@ class SoftDeletedForeignKeyTest extends TestCase
      * 掃描會檢查），指到已刪除資料回 422 的行為測在各自的測試：
      * `RelationDeprecationTest::test_soft_deleted_replacement_is_rejected`、
      * `TechniqueDeprecationTest::test_invalid_replacements_are_rejected`、
+     * `TechniqueMergePreviewTest::test_invalid_targets_are_rejected`、
      * `ImplementationTechniquePredicateApiTest::test_patch_rejects_invalid_relations`。
      */
-    private const OTHER_FOREIGN_KEYS = ['deprecate relation replaced_by_id', 'deprecate technique replaced_by_id', 'update implementationtechnique relation_id'];
+    private const OTHER_FOREIGN_KEYS = ['deprecate relation replaced_by_id', 'deprecate technique replaced_by_id', 'preview techniquemerge replaced_by_id', 'update implementationtechnique relation_id'];
 
     /** @return iterable<string, array{string, string}> */
     public static function requests(): iterable
@@ -142,7 +145,7 @@ class SoftDeletedForeignKeyTest extends TestCase
                         continue;
                     }
 
-                    $found[] = Str::of($name)->replaceMatches('/^(Store|Update|Index|Deprecate)(\w+)Request$/', '$1 $2')->lower()
+                    $found[] = Str::of($name)->replaceMatches('/^(Store|Update|Index|Deprecate|Preview)(\w+)Request$/', '$1 $2')->lower()
                         .' '.str_replace('.*.', '.0.', $field);
 
                     if (! in_array('bail', $strings, true) || ! in_array('integer', $strings, true)) {
@@ -215,6 +218,11 @@ class SoftDeletedForeignKeyTest extends TestCase
         }
 
         $type = Scope::factory()->create(['parent_class' => $top->id]);
+        // 文章端點只收 `post`，而且更新的那一篇本身要是文章：要刪除 `type` 時刪另一個分類，不能刪到 `post`
+        $post = $own === 'article' ? Scope::factory()->create(['name' => 'post', 'parent_class' => $top->id]) : null;
+        if ($only !== 'type') {
+            $type = $post ?? $type;
+        }
         $payload = ['type' => $type->id, 'title' => 'Own title'];
         $targets = ['type' => $type];
 
@@ -233,7 +241,7 @@ class SoftDeletedForeignKeyTest extends TestCase
         }
 
         $plural = Str::plural($own);
-        $existing = self::MODELS[$own]::factory()->create(['type' => $type->id]);
+        $existing = self::MODELS[$own]::factory()->create(['type' => ($post ?? $type)->id]);
 
         return [$mode === 'store' ? "/api/{$plural}" : "/api/{$plural}/{$existing->id}", $payload, $targets];
     }

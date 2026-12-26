@@ -19,9 +19,12 @@ class ImportArticleSourcesRequest extends FormRequest
     }
 
     /**
-     * `documentation_id` 不用 `ForeignId::rules()`：要連結的文章存不存在、能不能連，
+     * `documentation_id`、`article_id` 不用 `ForeignId::rules()`：要連結的文章存不存在、能不能連，
      * 由 `ArticleSourceService` 在 transaction 裡鎖住那一列之後再判斷（已刪除的同樣回 422），
      * 這裡只先確認它是整數，不合法的值不會拿去查資料庫。
+     *
+     * 兩個欄位只能帶一個：有 `article_id` 時不看 `documentation_id` 的規則（`exclude_with`），兩個都帶由
+     * `article_id` 的 `prohibits` 擋下；兩個都沒帶時，錯誤照舊報在 `documentation_id`。
      *
      * @return array<string, ValidationRule|array<mixed>|string>
      */
@@ -44,8 +47,18 @@ class ImportArticleSourcesRequest extends FormRequest
             /** 要連結的文章 id，只有 `link` 要帶。 */
             'items.*.documentation_id' => [
                 'bail',
+                'exclude_with:items.*.article_id',
                 'required_if:items.*.action,'.ArticleSourceService::ACTION_LINK,
                 'prohibited_unless:items.*.action,'.ArticleSourceService::ACTION_LINK,
+                'integer',
+                'min:1',
+                'distinct',
+            ],
+            /** 要連結的文章目前的編號（清單項目的 `article_id`），跟 `documentation_id` 擇一，只有 `link` 可以帶。不是文章的編號回 422。 */
+            'items.*.article_id' => [
+                'bail',
+                'prohibited_unless:items.*.action,'.ArticleSourceService::ACTION_LINK,
+                'prohibits:items.*.documentation_id',
                 'integer',
                 'min:1',
                 'distinct',
