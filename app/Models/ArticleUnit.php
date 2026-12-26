@@ -8,8 +8,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * 文章的一個段落單位（`article_units` 表），由 `ArticleUnitSync` 依文章內文寫入。
  *
- * 身分是 `(article_id, unit_id)`；`unit_id` 一旦有值就不改，原稿裡不見了也只填 `removed_at`，不刪列。
- * 文章之後改成作品時單位改掛到 `implementation_id`，所以兩欄都可為空；目前只寫 `article_id`，`implementation_id` 都是空值。
+ * 身分是（所屬的文章, `unit_id`）；`unit_id` 一旦有值就不改，原稿裡不見了也只填 `removed_at`，不刪列。
+ * 存成作品的文章，單位掛在 `implementation_id`；還存成文件的掛在 `article_id`。一個單位只用其中一欄，另一欄是空值。
  * 任何一欄指向的列真的刪掉（force delete），單位就跟著刪，就算另一欄還指著存在的列。
  * 目前沒有 API 讀這張表，也沒有後台可以改。
  * 不存單位在文章裡的順序（順序的唯一來源是原稿）；列的 id 只代表建立的先後。

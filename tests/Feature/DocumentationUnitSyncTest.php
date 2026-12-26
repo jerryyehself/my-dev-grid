@@ -27,6 +27,7 @@ class DocumentationUnitSyncTest extends TestCase
         parent::setUp();
 
         $this->post = Scope::factory()->create(['name' => 'post']);
+        Scope::factory()->create(['name' => 'work']);
         $this->actingAsOwner();
     }
 
@@ -53,9 +54,8 @@ class DocumentationUnitSyncTest extends TestCase
         $imported = $this->postJson('/api/article-sources/import', [
             'commit_sha' => $commit,
             'items' => [['key' => 'graph', 'expected_blob_sha' => self::blobSha($content), 'action' => 'create']],
-        ])->assertOk()->json('data.0.documentation_id');
-        $this->assertNotSame($id, $imported);
-        $this->assertSame(self::snapshot($id), self::snapshot($imported));
+        ])->assertOk()->json('data.0.article_id');
+        $this->assertSame(self::snapshot($id), self::snapshot($imported, 'implementation_id'));
     }
 
     #[TestDox('修改內文：單位跟著更新，ID 不變，刪掉的一節標成移除')]
@@ -176,9 +176,9 @@ class DocumentationUnitSyncTest extends TestCase
      *
      * @return list<array<string, mixed>>
      */
-    private static function snapshot(int $articleId): array
+    private static function snapshot(int $articleId, string $column = 'article_id'): array
     {
-        return ArticleUnit::with('parent')->where('article_id', $articleId)->orderBy('id')->get()
+        return ArticleUnit::with('parent')->where($column, $articleId)->orderBy('id')->get()
             ->map(fn (ArticleUnit $row) => [
                 'unit_id' => $row->unit_id,
                 'parent' => $row->parent?->unit_id,

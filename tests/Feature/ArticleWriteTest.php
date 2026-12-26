@@ -22,10 +22,11 @@ use Tests\Concerns\CapturesSecurityEvents;
 use Tests\TestCase;
 
 /**
- * 文章的寫入端點（`/api/articles`）。文章還存在 `documentations`，所以同一個寫入從 `/api/documentations` 做，
- * 資料庫要變成完全一樣：前半段每個情境各走一次兩個端點，比對整個資料庫的結果。
+ * 文章的寫入端點（`/api/articles`），文章還存在 `documentations` 時：同一個修改從 `/api/documentations` 做，
+ * 資料庫要變成完全一樣，前半段每個情境各走一次兩個端點，比對整個資料庫的結果。
  *
- * 後半段是不能寫的：另一個編號、專案、不是文章的文件、已刪除的、已經改存成作品的，每一種都確認資料庫沒有動。
+ * 後半段是不能寫的：另一個編號、專案、不是文章的文件、已刪除的，每一種都確認資料庫沒有動。
+ * 新增的文章，以及已經存成作品的文章，在 `ArticleWorkWriteTest` 測。
  */
 class ArticleWriteTest extends TestCase
 {
@@ -86,7 +87,6 @@ class ArticleWriteTest extends TestCase
             'body' => self::BODY,
             'status' => 1,
             'creation_date' => '2026-10-01',
-            'note' => '備註',
             'techniques' => [['id' => $this->techniques['Beta']->id, 'relation_id' => $this->relation('about')], ['id' => $this->techniques['Alpha']->id, 'relation_id' => $this->relation('about')]],
             'implementations' => [['id' => $this->projects['Site']->id, 'relation_id' => $this->relation('aboutProject')]],
         ];
@@ -95,7 +95,7 @@ class ArticleWriteTest extends TestCase
     /** 一篇已經連好技術、專案、引用、段落單位，也記過匯入名稱的文章。 */
     private function existingArticle(): Documentation
     {
-        $id = $this->postJson('/api/documentations', $this->payload(['title' => '既有文章']))->assertCreated()->json('data.id');
+        $id = $this->postJson('/api/documentations', $this->payload(['title' => '既有文章', 'note' => '備註']))->assertCreated()->json('data.id');
         $article = Documentation::findOrFail($id);
         app(NomenRecorder::class)->recordArticle($article, ['techniques' => ['Alpha'], 'projects' => ['Site']]);
 
@@ -109,22 +109,20 @@ class ArticleWriteTest extends TestCase
      */
     public static function writes(): iterable
     {
-        yield '新增已發布的文章' => [[['POST']], 201];
-        yield '新增草稿，只有必填欄位' => [[['POST', [], ['body', 'status', 'creation_date', 'note', 'techniques', 'implementations']]], 201];
         yield '修改內文：少一節、換一項來源' => [[['PUT', ['body' => "## 甲 {#a}\n\n改過。\n\n## 來源\n\n- 一：https://example.com/one\n- 三：https://example.com/three\n"]]], 200];
         yield '清空內文' => [[['PUT', ['body' => null]]], 200];
-        yield '只改標題，不帶連結與內文' => [[['PUT', ['title' => '新標題'], ['body', 'status', 'creation_date', 'note', 'techniques', 'implementations']]], 200];
+        yield '只改標題，不帶連結與內文' => [[['PUT', ['title' => '新標題'], ['body', 'status', 'creation_date', 'techniques', 'implementations']]], 200];
         yield '清空技術與專案' => [[['PUT', ['techniques' => [], 'implementations' => []]]], 200];
         yield 'PATCH 跟 PUT 一樣' => [[['PATCH', ['title' => '新標題']]], 200];
         yield '取消發布' => [[['PUT', ['status' => 0]]], 200];
         yield '取消發布後再發布' => [[['PUT', ['status' => 0]], ['PUT', ['status' => 1]]], 200];
+        yield '改備註與網址' => [[['PUT', ['note' => '新的備註', 'url' => 'https://example.com/x', 'uri' => 'https://example.com/y']]], 200];
         yield '刪除' => [[['DELETE']], 200];
-        yield '新增時段落 ID 重複' => [[['POST', ['body' => "## 甲 {#a}\n\n一\n\n## 乙 {#a}\n\n二\n"]]], 422];
         yield '修改時段落 ID 重複' => [[['PUT', ['title' => '不會寫入', 'body' => "## 甲 {#a}\n\n一\n\n## 乙 {#a}\n\n二\n"]]], 422];
-        yield '新增時沒有標題' => [[['POST', [], ['title']]], 422];
+        yield '沒有標題' => [[['PUT', [], ['title']]], 422];
         yield '修改時沒有分類' => [[['PUT', [], ['type']]], 422];
         yield '分類不存在' => [[['PUT', ['type' => 999999]]], 422];
-        yield '網址不是 http' => [[['POST', ['url' => 'javascript:alert(1)']]], 422];
+        yield '網址不是 http' => [[['PUT', ['url' => 'javascript:alert(1)']]], 422];
         yield '日期看不懂' => [[['PUT', ['creation_date' => 'not a date']]], 422];
         yield '技術不存在' => [[['PUT', ['techniques' => [['id' => 999999, 'relation_id' => 1]]]]], 422];
     }
@@ -133,7 +131,7 @@ class ArticleWriteTest extends TestCase
      * @param  list<array{0: string, 1?: array<string, mixed>, 2?: list<string>}>  $steps
      */
     #[DataProvider('writes')]
-    #[TestDox('從文章端點寫入，資料庫與稽核紀錄的結果跟從文件端點寫入完全相同')]
+    #[TestDox('文章還存成文件時，從文章端點修改跟從文件端點修改，資料庫與稽核紀錄完全相同')]
     public function test_a_write_has_the_same_result_as_through_documentations(array $steps, int $status): void
     {
         $article = $this->existingArticle();
@@ -145,8 +143,7 @@ class ArticleWriteTest extends TestCase
             $this->captureLogs();
             foreach ($steps as $step) {
                 [$method, $overrides, $without] = $step + [1 => [], 2 => []];
-                $url = "/api/{$resource}".($method === 'POST' ? '' : "/{$article->id}");
-                $response = $this->json($method, $url, $method === 'DELETE' ? [] : Arr::except($this->payload($overrides), $without));
+                $response = $this->json($method, "/api/{$resource}/{$article->id}", $method === 'DELETE' ? [] : Arr::except($this->payload($overrides), $without));
             }
             $results[$resource] = [
                 'status' => $response->getStatusCode(),
@@ -197,13 +194,16 @@ class ArticleWriteTest extends TestCase
         $this->assertSame([$this->techniques['Alpha']->id, $this->techniques['Beta']->id], $created->json('data.techniques.*.id'));
         $this->assertSame([$this->projects['Site']->id, $hidden->id], $created->json('data.implementations.*.id'));
 
-        $updated = $this->putJson("/api/articles/{$id}", $this->payload(['title' => '新標題', 'techniques' => []]))->assertOk()->assertJsonPath('message', 'Article updated.');
-        $this->assertSame(['data', 'message'], array_keys($updated->json()));
-        $this->assertSame($this->getJson("/api/articles/{$id}")->json(), $updated->json('data'));
-        $this->assertSame(['新標題', []], [$updated->json('data.title'), $updated->json('data.techniques')]);
+        // 剛新增的存成作品，另一篇還存成文件
+        foreach ([$id, $this->existingArticle()->id] as $id) {
+            $updated = $this->putJson("/api/articles/{$id}", $this->payload(['title' => '新標題', 'techniques' => []]))->assertOk()->assertJsonPath('message', 'Article updated.');
+            $this->assertSame(['data', 'message'], array_keys($updated->json()));
+            $this->assertSame($this->getJson("/api/articles/{$id}")->json(), $updated->json('data'));
+            $this->assertSame(['新標題', []], [$updated->json('data.title'), $updated->json('data.techniques')]);
 
-        $this->assertSame(['message' => '新標題 was deleted.'], $this->deleteJson("/api/articles/{$id}")->assertOk()->json());
-        $this->getJson("/api/articles/{$id}")->assertNotFound();
+            $this->assertSame(['message' => '新標題 was deleted.'], $this->deleteJson("/api/articles/{$id}")->assertOk()->json());
+            $this->getJson("/api/articles/{$id}")->assertNotFound();
+        }
     }
 
     #[TestDox('被引用的那一頁的標題，從文章端點新增、修改時一樣會去抓')]
@@ -224,7 +224,7 @@ class ArticleWriteTest extends TestCase
         $article = $this->existingArticle();
         $before = $this->database();
 
-        foreach (['document', 'sourcesite', 'project', 'work'] as $name) {
+        foreach (['document', 'sourcesite', 'project'] as $name) {
             foreach ([['POST', '/api/articles'], ['PUT', "/api/articles/{$article->id}"], ['PATCH', "/api/articles/{$article->id}"]] as [$method, $url]) {
                 $response = $this->json($method, $url, $this->payload(['type' => $this->scope($name), 'techniques' => [], 'implementations' => []]));
                 $response->assertUnprocessable();
@@ -331,8 +331,8 @@ class ArticleWriteTest extends TestCase
         $this->assertSame($before['implementations'], $this->database(raw: true)['implementations']);
     }
 
-    #[TestDox('已經改存成作品的文章：目前的編號回 409，舊編號回 404，什麼都不寫')]
-    public function test_an_article_stored_as_a_work_cannot_be_written_yet(): void
+    #[TestDox('已經存成作品的文章：目前的編號可以寫，舊編號回 404；舊的那一列不動')]
+    public function test_only_the_current_id_of_a_moved_article_can_be_written(): void
     {
         $this->fixedIds();
         Implementation::factory()->create(['id' => 25, 'type' => $this->scope('work'), 'title' => '文章 14']);
@@ -340,13 +340,17 @@ class ArticleWriteTest extends TestCase
         DB::table('documentations')->where('id', 14)->update(['deleted_at' => now()]);
         $before = $this->database(raw: true);
 
-        $this->getJson('/api/articles/25')->assertOk();
-        foreach ([25 => 409, 14 => 404] as $id => $status) {
-            $this->putJson("/api/articles/{$id}", $this->payload(['title' => '不會寫入']))->assertStatus($status);
-            $this->deleteJson("/api/articles/{$id}")->assertStatus($status);
-        }
-
+        $this->getJson('/api/articles/14')->assertOk()->assertJsonPath('id', 25);
+        $this->assertNotFound($this->putJson('/api/articles/14', $this->payload(['title' => '不會寫入'])));
+        $this->assertNotFound($this->deleteJson('/api/articles/14'));
         $this->assertSame($before, $this->database(raw: true));
+
+        $this->putJson('/api/articles/25', ['type' => $this->post, 'title' => '改過'])->assertOk()->assertJsonPath('data.id', 25);
+        $this->deleteJson('/api/articles/25')->assertOk();
+        $after = $this->database(raw: true);
+        $this->assertSame($before['documentations'], $after['documentations']);
+        // 專案 14 也沒有動，只有文章那一列變了
+        $this->assertSame(['改過'], array_values(array_diff(array_column($after['implementations'], 'title'), array_column($before['implementations'], 'title'))));
     }
 
     /**

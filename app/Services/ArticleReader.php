@@ -84,51 +84,39 @@ final class ArticleReader
     }
 
     /**
-     * 要修改或刪除的文章。只認目前的編號，不換成另一個編號再找：舊分頁拿著搬家前的編號來存檔時，不能改到
-     * 它沒看過的那一份。不過濾草稿：寫入都要先登入。
-     *
-     * 已經改存成作品的文章，寫入還沒有支援，回 409：文章明明打得開，回 404 會讓人以為它不見了。
+     * 要修改或刪除的文章，可能是任何一種存法。只認目前的編號，不換成另一個編號再找：舊分頁拿著搬家前的編號來存檔時，
+     * 不能改到它沒看過的那一份。不過濾草稿：寫入都要先登入。
      *
      * @param  string  $id  網址上的值，還沒驗證
      */
-    public function findForWriting(string $id): Documentation
+    public function findForWriting(string $id): Documentation|Implementation
     {
         $article = Implementation::isPositiveBigint($id) ? $this->findByCurrentId((int) $id) : null;
-
         abort_if($article === null, 404);
-        abort_if($article instanceof Implementation, 409, '這篇文章已經換了存放的地方，目前還不能修改或刪除。');
 
         return $article;
     }
 
     /** 寫入之後重新讀一次，讓寫入端點的回應跟讀取端點完全相同（連結的順序、日期的格式、資料庫的預設值）。 */
-    public function reload(Documentation $article): Documentation
+    public function reload(Documentation|Implementation $article): Documentation|Implementation
     {
-        return $this->documentations()->findOrFail($article->id);
+        return ($article instanceof Implementation ? $this->works() : $this->documentations())->findOrFail($article->id);
     }
 
     /**
-     * 這幾筆文件對應的文章目前的編號。不是文章的不列。
+     * 還存成文件的文章佔用的編號：自己的，加上對照表裡的另一個。
      *
-     * 已刪除的那一列有兩種：文章真的刪掉了，編號照舊；或是改存成作品了，目前的編號是作品的。
-     *
-     * @param  Collection<int, Documentation>  $documentations  可以含已軟刪除的
-     * @return array<int, int> 文件的 id => 文章目前的編號
+     * @return list<int>
      */
-    public function currentIds(Collection $documentations): array
+    public function numbersOfDocumentations(): array
     {
-        $post = Documentation::articleTypeId();
-        $articles = $documentations->filter(fn (Documentation $documentation) => $post !== null && (int) $documentation->type === $post);
-        $counterparts = $articles
-            ->filter(fn (Documentation $article) => $article->trashed())
-            ->mapWithKeys(fn (Documentation $article) => [$article->id => ArticleIdMap::counterpart($article->id)])
-            ->filter();
-        $moved = $counterparts->isEmpty() ? [] : $this->works()->whereKey($counterparts->values()->all())->pluck('id')->all();
-
-        return $counterparts->intersect($moved)->all() + $articles->mapWithKeys(fn (Documentation $article) => [$article->id => $article->id])->all();
+        return Documentation::query()->articles()->pluck('id')
+            ->flatMap(fn (int $id) => array_filter([$id, ArticleIdMap::counterpart($id)]))
+            ->all();
     }
 
-    private function findByCurrentId(int $id): Documentation|Implementation|null
+    /** 用目前的編號找文章，兩張表都看，作品優先。不過濾草稿；已刪除的找不到。 */
+    public function findByCurrentId(int $id): Documentation|Implementation|null
     {
         return $this->works()->find($id) ?? $this->documentations()->find($id);
     }
@@ -158,11 +146,11 @@ final class ArticleReader
      */
     private function works(): Builder
     {
-        return Implementation::query()->whereHas('articleContent')
+        return Implementation::query()->articles()
             ->with([
                 'scope',
                 'articleContent.techniques' => fn ($query) => $this->orderById($query),
-                'articleContent.projects' => fn ($query) => $this->orderById($query->visibleToViewer()),
+                'articleProjects' => fn ($query) => $this->orderById($query->visibleToViewer()),
             ]);
     }
 

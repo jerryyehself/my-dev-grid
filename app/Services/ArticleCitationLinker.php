@@ -3,18 +3,25 @@
 namespace App\Services;
 
 use App\Models\Documentation;
+use App\Models\DocumentationImplementationLink;
 use App\Models\EntityRelation;
+use App\Models\Implementation;
 use App\Models\Relation;
 use App\Models\Scope;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use LogicException;
 
 /**
- * 把文章來源節列的外部來源（`ArticleCitationExtractor`）建成文件，再用 `references` 從文章連過去。
+ * 把文章來源節列的外部來源（`ArticleCitationExtractor`）建成文件，再從文章連過去。
  * 由文章匯入（`ArticleSourceService`）在新增、更新文章時呼叫，後台新增文章或改了內文時也呼叫
- * （`DocumentationController`），跟寫文章在同一個 transaction；已經在站上的文章用 `articles:sync-citations` 回填。
+ * （`DocumentationWriter`），跟寫文章在同一個 transaction；已經在站上的文章用 `articles:sync-citations` 回填。
+ *
+ * 引用邊放在哪裡看文章的存法，規則兩種都一樣：
+ * - 存成作品的文章：`documentation_implementation`，述詞 `documentReferencedBy`（這張表的主詞固定是文件）。
+ * - 還存成文件的文章：`entity_relations`（`entity_type = documentation`），述詞 `references`，文章是主詞。
  *
  * 每個網址對到一筆文件（單頁；不建網站那一層），依序找：
  * 1. `citation_key` 相同的文件，含已軟刪除的。已軟刪除的不復活也不另建（鍵有唯一索引），只回警告、不連。
@@ -34,22 +41,26 @@ use LogicException;
  * （回填指令的 `--dry-run` 例外：整批包在一個要回滾的 transaction 裡）。抓不到不影響匯入。
  * 去重鍵超過 255 字（`citation_key` 是 varchar(255)）的不建，記 log 並回警告。
  *
- * 邊（`entity_relations`，`entity_type = documentation`）只看（文章, 文件, 述詞）在不在，不分文章的版本：
- * 這次清單上有、還沒有邊的補上；這篇文章用 `references`（或沿改用解析後是它的舊述詞）連出去、
- * 這次清單上沒有的刪掉（`entity_relations` 沒有軟刪除）。被引用的文件不刪，就算已經沒有文章引用它。
+ * 邊只看（文章, 文件, 述詞）在不在，不分文章的版本：這次清單上有、還沒有邊的補上；這篇文章用引用述詞
+ * （或沿改用解析後是它的舊述詞）連出去、這次清單上沒有的刪掉（連結表沒有軟刪除）。
+ * 被引用的文件不刪，就算已經沒有文章引用它。
  * 補邊時同一篇文章的另一次同步搶先建了同一條邊，一樣撞唯一索引：包在 savepoint 裡，撞到就重查、當成已經有了。
- * 跟 `ArticleAboutLinker` 只增不刪不同：文件對文件的引用邊目前只有這裡會寫，來源節就是唯一的依據。
+ * 跟 `ArticleAboutLinker` 只增不刪不同：引用邊只有這裡會寫，來源節就是唯一的依據。
  *
  * 發布狀態：引文流程建的文件（`citation_key` 有值）至少有一篇已發布、沒刪除的文章引用它才是已發布，否則是草稿，
- * 只被草稿文章引用的來源不會出現在公開的讀取端點上。這次邊有變動或仍在清單上的文件都重算一次；
- * 文章本身發布、取消發布、刪除、還原時，由 `Documentation` 的 model 事件呼叫 `refreshCitedBy()` 重算它引用的文件；
- * 文章的分類從 `post` 改成別的時，同一個地方呼叫 `unlinkAll()` 刪掉它的引用邊再重算（不是文章就不算引用）。
+ * 只被草稿文章引用的來源不會出現在公開的讀取端點上。兩種存法的文章都算，不管是從哪一種觸發重算的。
+ * 這次邊有變動或仍在清單上的文件都重算一次；
+ * 文章本身發布、取消發布、刪除、還原時，由 `Documentation`、`Implementation` 的 model 事件重算它引用的文件；
+ * 還存成文件的文章，分類從 `post` 改成別的時，`Documentation` 的事件呼叫 `unlinkAll()` 刪掉它的引用邊再重算（不是文章就不算引用）。
  * 共用的既有文件（`citation_key` 是 NULL）不重算，維持原本的狀態。
  */
 final class ArticleCitationLinker
 {
-    /** 文章連到被引用文件的述詞。 */
+    /** 文章連到被引用文件的述詞，文章還存成文件時用。 */
     public const PREDICATE = 'references';
+
+    /** 同一件事，文章存成作品時用；主詞是被引用的文件。 */
+    public const WORK_PREDICATE = 'documentReferencedBy';
 
     /** `documentations.citation_key` 與 `title` 的長度上限（varchar(255)）。 */
     public const MAX_LENGTH = 255;
@@ -88,22 +99,23 @@ final class ArticleCitationLinker
      * @param  array<string, string>  $titles  網址 => 那一頁的官方標題（`prefetchTitles()` 的結果）
      * @return list<array{code: string, message: string, line: int|null}> 警告；沒有問題就是空的
      */
-    public function sync(Documentation $article, int $firstLine = 1, array $titles = []): array
+    public function sync(Documentation|Implementation $article, int $firstLine = 1, array $titles = []): array
     {
         $this->unkeyed = null;
         $warnings = [];
 
         // 述詞已棄用、有改用對象時改用改用對象（同 ArticleAboutLinker）；找不到就整篇不動，連刪除也不做
-        $relation = Relation::resolveByName(self::PREDICATE);
+        $predicate = $article instanceof Implementation ? self::WORK_PREDICATE : self::PREDICATE;
+        $relation = Relation::resolveByName($predicate);
         if ($relation === null) {
-            return [self::warning('citation_predicate_missing', '找不到述詞「'.self::PREDICATE.'」，來源節沒有建立任何連結。', null)];
+            return [self::warning('citation_predicate_missing', "找不到述詞「{$predicate}」，來源節沒有建立任何連結。", null)];
         }
         if ($relation->isDeprecated()) {
             return [self::warning('citation_predicate_deprecated', "述詞「{$relation->name}」已棄用，而且沒有可用的改用對象，來源節沒有建立任何連結。", null)];
         }
         $relationIds = Relation::idsResolvingTo($relation->id);
 
-        $citations = $this->extractor->extract((string) $article->body);
+        $citations = $this->extractor->extract((string) $article->articleFields()->body);
 
         $found = [];
         foreach ($citations as $i => $citation) {
@@ -121,7 +133,7 @@ final class ArticleCitationLinker
             if (! array_key_exists($i, $found)) {
                 // 不記網址本身：只要找得到是哪篇文章的哪一行
                 Log::warning('文章引文：網址的去重鍵超過長度上限，沒有建立文件。', [
-                    'documentation_id' => $article->id,
+                    NomenRecorder::articleContext($article).'_id' => $article->id,
                     'line' => $line,
                     'key_length' => mb_strlen($citation['key']),
                 ]);
@@ -149,40 +161,34 @@ final class ArticleCitationLinker
                     $retitled++;
                 }
             }
-            if ($document->id !== $article->id) {
+            // 作品的 id 跟文件的 id 是兩套編號，相同時不是同一筆
+            if ($article instanceof Implementation || $document->id !== $article->id) {
                 $wanted[$document->id] = true;
             }
         }
 
-        $existing = EntityRelation::where('entity_type', 'documentation')
-            ->where('subject_id', $article->id)
-            ->whereIn('relation_id', $relationIds)
-            ->pluck('object_id')
-            ->map(fn ($id) => (int) $id)
-            ->unique()
-            ->all();
+        $existing = self::citedIds($article, $relationIds);
 
         $attach = array_values(array_diff(array_keys($wanted), $existing));
         $detach = array_values(array_diff($existing, array_keys($wanted)));
 
         $attached = 0;
         foreach ($attach as $documentId) {
-            $attached += $this->attach($article->id, $documentId, $relation->id) ? 1 : 0;
+            $attached += $this->attach($article, $documentId, $relation->id) ? 1 : 0;
         }
         if ($detach !== []) {
-            EntityRelation::where('entity_type', 'documentation')
-                ->where('subject_id', $article->id)
+            self::edges($article)
                 ->whereIn('relation_id', $relationIds)
-                ->whereIn('object_id', $detach)
+                ->whereIn(self::citedColumn($article), $detach)
                 ->delete();
         }
 
-        $this->refreshStatuses([...array_keys($wanted), ...$detach], $relationIds);
+        $this->refreshDocuments([...array_keys($wanted), ...$detach]);
 
         if ($attached > 0 || $detach !== [] || $created > 0 || $retitled > 0) {
-            // entity_relations 沒有 model 事件的稽核紀錄，這裡記筆數，不記網址與標題
+            // 引用邊沒有 model 事件的稽核紀錄，這裡記筆數，不記網址與標題
             Log::info('文章引文：已同步。', [
-                'documentation_id' => $article->id,
+                NomenRecorder::articleContext($article).'_id' => $article->id,
                 'created_documents' => $created,
                 'retitled_documents' => $retitled,
                 'attached' => $attached,
@@ -219,34 +225,28 @@ final class ArticleCitationLinker
 
     /**
      * 重算這篇文章用引用述詞連過去的文件的發布狀態，邊不動。文章發布、取消發布、刪除、還原之後呼叫
-     * （`Documentation` 的 model 事件），規則跟 `sync()` 一樣（`refreshStatuses()`）。
-     *
-     * 沒有連出去的邊就直接結束，不查述詞：每次改任何文件的發布狀態都會走到這裡，大多數文件沒有引用邊。
-     * 述詞已棄用也照樣重算（邊還在，狀態要對）；找不到述詞時不動，跟 `sync()` 一樣。
+     * （`Documentation`、`Implementation` 的 model 事件），規則跟 `sync()` 一樣（`refreshDocuments()`）。
      */
-    public function refreshCitedBy(Documentation $article): void
+    public function refreshCitedBy(Documentation|Implementation $article): void
     {
-        $edges = EntityRelation::where('entity_type', 'documentation')
-            ->where('subject_id', $article->id)
-            ->get(['object_id', 'relation_id']);
-        if ($edges->isEmpty()) {
-            return;
+        $this->refreshDocuments($this->citedDocumentIds($article));
+    }
+
+    /**
+     * 這篇文章用引用述詞連過去的文件。
+     *
+     * 沒有連出去的邊就直接結束，不查述詞：每次改任何文件或專案的公開狀態都會走到這裡，大多數沒有引用邊。
+     * 述詞已棄用也照樣算（邊還在，狀態要對）；找不到述詞時當成沒有引用，跟 `sync()` 一樣。
+     *
+     * @return list<int>
+     */
+    public function citedDocumentIds(Documentation|Implementation $article): array
+    {
+        if (self::edges($article)->doesntExist()) {
+            return [];
         }
 
-        $relation = Relation::resolveByName(self::PREDICATE);
-        if ($relation === null) {
-            return;
-        }
-        $relationIds = Relation::idsResolvingTo($relation->id);
-
-        $documentIds = $edges
-            ->filter(fn (EntityRelation $edge) => in_array((int) $edge->relation_id, $relationIds, true))
-            ->map(fn (EntityRelation $edge) => (int) $edge->object_id)
-            ->unique()
-            ->values()
-            ->all();
-
-        $this->refreshStatuses($documentIds, $relationIds);
+        return self::citedIds($article, self::predicateIds($article instanceof Implementation ? self::WORK_PREDICATE : self::PREDICATE));
     }
 
     /**
@@ -272,7 +272,7 @@ final class ArticleCitationLinker
         }
         $edges->delete();
 
-        $this->refreshStatuses($documentIds, $relationIds);
+        $this->refreshDocuments($documentIds);
         Log::info('文章引文：文章改成其他分類，已刪除它的引用邊。', [
             'documentation_id' => $article->id,
             'detached' => count($documentIds),
@@ -288,14 +288,14 @@ final class ArticleCitationLinker
      * 3. 其他（已經是抓到的標題，或站主在後台改過）：不動，不抓。
      * 共用的既有文件（`citation_key` 是 NULL）不在範圍內。用 `save()` 改，後台稽核紀錄記得到。
      *
-     * @param  iterable<Documentation>  $articles
+     * @param  iterable<Documentation|Implementation>  $articles
      * @return list<array{id: int, before: string, after: string}> 改了標題的文件
      */
     public function refreshTitles(iterable $articles): array
     {
         $byKey = [];
         foreach ($articles as $article) {
-            foreach ($this->extractor->extract((string) $article->body) as $citation) {
+            foreach ($this->extractor->extract((string) $article->articleFields()->body) as $citation) {
                 // 好幾篇指定的不同時用最後一篇的，跟依序 sync() 的結果一樣
                 $byKey[$citation['key']]['override'] = $citation['title'] ?? $byKey[$citation['key']]['override'] ?? null;
                 $byKey[$citation['key']]['fallbacks'][] = mb_substr($citation['label'] ?? $citation['url'], 0, self::MAX_LENGTH);
@@ -353,19 +353,16 @@ final class ArticleCitationLinker
      *
      * @return bool 這次有沒有新建；重查到別人建的那條是 false
      */
-    private function attach(int $articleId, int $documentId, int $relationId): bool
+    private function attach(Documentation|Implementation $article, int $documentId, int $relationId): bool
     {
-        $edge = [
-            'entity_type' => 'documentation',
-            'subject_id' => $articleId,
-            'object_id' => $documentId,
-            'relation_id' => $relationId,
-        ];
+        $edges = self::edges($article);
+        $edge = ['relation_id' => $relationId, self::citedColumn($article) => $documentId]
+            + ($article instanceof Implementation ? ['implementation_id' => $article->id] : ['entity_type' => 'documentation', 'subject_id' => $article->id]);
 
         try {
-            DB::transaction(fn () => EntityRelation::create($edge));
+            DB::transaction(fn () => $edges->getModel()->newQuery()->create($edge));
         } catch (UniqueConstraintViolationException $e) {
-            if (! EntityRelation::where($edge)->exists()) {
+            if ($edges->where($edge)->doesntExist()) {
                 // 不讓它以原本的型別往外丟：匯入把這個型別當成「同一篇文章剛被匯入過」，訊息會誤導人
                 throw new LogicException('建立引用邊時撞到唯一索引，但重查不到同一條邊。', previous: $e);
             }
@@ -467,27 +464,34 @@ final class ArticleCitationLinker
     /**
      * 重算引文流程建的文件的發布狀態：至少一篇已發布、沒刪除的文章用引用述詞連過來才是已發布。
      *
+     * 兩種存法的引用邊都要看：同一份來源可能同時被還存成文件的文章與已經存成作品的文章引用，只看一邊會把
+     * 另一邊還在引用的來源改回草稿。
+     *
      * @param  list<int>  $documentIds
-     * @param  list<int>  $relationIds  引用述詞，以及沿改用解析後是它的舊述詞
      */
-    private function refreshStatuses(array $documentIds, array $relationIds): void
+    public function refreshDocuments(array $documentIds): void
     {
         if ($documentIds === []) {
             return;
         }
 
-        $published = EntityRelation::query()
+        $citedByDocumentations = EntityRelation::query()
             ->where('entity_type', 'documentation')
-            ->whereIn('relation_id', $relationIds)
+            ->whereIn('relation_id', self::predicateIds(self::PREDICATE))
             ->whereIn('object_id', $documentIds)
             ->whereExists(fn ($query) => $query->selectRaw('1')
                 ->from('documentations as citing')
                 ->whereColumn('citing.id', 'entity_relations.subject_id')
                 ->where('citing.status', Documentation::STATUS_PUBLISHED)
                 ->whereNull('citing.deleted_at'))
-            ->pluck('object_id')
-            ->map(fn ($id) => (int) $id)
-            ->flip();
+            ->pluck('object_id');
+        // 專案不算引用：就算有人在後台用同一個述詞把專案連到這份文件，也不能因此公開它
+        $citedByWorks = DocumentationImplementationLink::query()
+            ->whereIn('relation_id', self::predicateIds(self::WORK_PREDICATE))
+            ->whereIn('documentation_id', $documentIds)
+            ->whereHas('implementation', fn ($citing) => $citing->articles()->where('is_visible', true))
+            ->pluck('documentation_id');
+        $published = $citedByDocumentations->concat($citedByWorks)->map(fn ($id) => (int) $id)->flip();
 
         $documents = Documentation::whereIn('id', array_unique($documentIds))->whereNotNull('citation_key')->get();
         foreach ($documents as $document) {
@@ -498,6 +502,47 @@ final class ArticleCitationLinker
                 $document->save();
             }
         }
+    }
+
+    /**
+     * 這篇文章從放引用邊的那張連結表連出去的邊，不分述詞。
+     *
+     * @return Builder<EntityRelation>|Builder<DocumentationImplementationLink>
+     */
+    private static function edges(Documentation|Implementation $article): Builder
+    {
+        return $article instanceof Implementation
+            ? DocumentationImplementationLink::query()->where('implementation_id', $article->id)
+            : EntityRelation::query()->where('entity_type', 'documentation')->where('subject_id', $article->id);
+    }
+
+    /** `edges()` 那張表裡，被引用的文件是哪一欄。 */
+    private static function citedColumn(Documentation|Implementation $article): string
+    {
+        return $article instanceof Implementation ? 'documentation_id' : 'object_id';
+    }
+
+    /**
+     * @param  list<int>  $relationIds
+     * @return list<int>
+     */
+    private static function citedIds(Documentation|Implementation $article, array $relationIds): array
+    {
+        return self::edges($article)
+            ->whereIn('relation_id', $relationIds)
+            ->pluck(self::citedColumn($article))
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    /** @return list<int> 引用述詞，以及沿改用解析後是它的舊述詞；找不到述詞時是空的 */
+    private static function predicateIds(string $name): array
+    {
+        $relation = Relation::resolveByName($name);
+
+        return $relation === null ? [] : Relation::idsResolvingTo($relation->id);
     }
 
     /** @return array{code: string, message: string, line: int|null} */

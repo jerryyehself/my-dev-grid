@@ -67,7 +67,7 @@ class DocumentationController extends Controller
 
     #[Endpoint(
         title: '更新文件',
-        description: '更新文件欄位；有帶技術或實作時一併同步關聯。需要登入並有更新權限。分類是文章（post）而且內文有改時，段落單位與來源節的引用會一併更新；標題行尾的 {#id} 有重複或太長時回 422，文件不會更新。文章引用的文件只有在至少一篇已發布的文章引用時才公開，文章改發布狀態時跟著重算。',
+        description: '更新文件欄位；有帶技術或實作時一併同步關聯，沒帶到的會移除（改存成作品的文章例外，不會移除）。需要登入並有更新權限。分類是文章（post）而且內文有改時，段落單位與來源節的引用會一併更新；標題行尾的 {#id} 有重複或太長時回 422，文件不會更新。文章引用的文件只有在至少一篇已發布的文章引用時才公開，文章改發布狀態時跟著重算。',
     )]
     public function update(UpdateDocumentationRequest $request, Documentation $documentation)
     {

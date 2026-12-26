@@ -22,50 +22,59 @@ class StoreDocumentationRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'type' => ['required', ...ForeignId::rules('scopes'), ...$this->typeRules()],
+            'type' => ['required', ...ForeignId::rules('scopes'), ...$this->extraRules('type')],
             'title' => 'required|string|max:255',
             // 只收 http／https：這個欄位會被當成可點的連結輸出，不限 scheme 的話
             // javascript:、data: 這類網址存進來，點下去就可能在瀏覽器裡執行
             /** 外部連結，只接受 http 或 https 網址。 */
-            'url' => 'nullable|url:http,https',
+            'url' => ['nullable', 'url:http,https', ...$this->extraRules('url')],
             // 跟 url 一樣只收 http／https；目前沒有資料、前端也沒讀，之後再評估要不要刪掉這個欄位
             /** 外部連結，只接受 http 或 https 網址。 */
-            'uri' => 'nullable|url:http,https',
+            'uri' => ['nullable', 'url:http,https', ...$this->extraRules('uri')],
             // 內文是 Markdown 原文,不設長度上限:Postgres 的 text 沒有上限,
             // 而一篇文章要多長是寫作的事,不該由驗證規則替作者決定
             /** 文件內文（Markdown 原文），沒有長度上限。 */
             'body' => 'nullable|string',
-            'note' => 'nullable|string',
+            'note' => ['nullable', 'string', ...$this->extraRules('note')],
             'status' => 'nullable|integer',
             'creation_date' => 'nullable|date',
             'techniques' => 'sometimes|array',
             'techniques.*.id' => ['required', ...ForeignId::rules('techniques')],
-            // 連結表 documentation_technique 的主詞是文件、受詞是技術，所以這裡文件是主詞端
             /** 連結用的關係 id。兩端實體的分類須符合該關係規定的主詞與受詞分類（子分類也算符合）。不能用已棄用的關係建立新的連結，既有的連結照舊可以保留。 */
             'techniques.*.relation_id' => [
-                'required', ...ForeignId::rules('relations'),
-                new RelationFitsLinkedScopes(RelationFitsLinkedScopes::OWN_IS_SUBJECT, Technique::class),
-                new RelationIsNotDeprecated(null, 'techniques'),
+                'required', ...ForeignId::rules('relations'), ...$this->linkRules('techniques'),
             ],
             'implementations' => 'sometimes|array',
-            'implementations.*.id' => ['required', ...ForeignId::rules('implementations')],
-            // 連結表 documentation_implementation 的主詞是文件、受詞是實作，所以這裡文件是主詞端
+            'implementations.*.id' => ['required', ...ForeignId::rules('implementations'), ...$this->extraRules('implementations.*.id')],
             /** 連結用的關係 id。兩端實體的分類須符合該關係規定的主詞與受詞分類（子分類也算符合）。不能用已棄用的關係建立新的連結，既有的連結照舊可以保留。 */
             'implementations.*.relation_id' => [
-                'required', ...ForeignId::rules('relations'),
-                new RelationFitsLinkedScopes(RelationFitsLinkedScopes::OWN_IS_SUBJECT, Implementation::class),
-                new RelationIsNotDeprecated(null, 'implementations'),
+                'required', ...ForeignId::rules('relations'), ...$this->linkRules('implementations'),
             ],
         ];
     }
 
     /**
-     * 分類另外要符合的規則；只收某一種文件的請求覆寫它。
+     * 某個欄位另外要符合的規則；只收某一種文件的請求覆寫它。
      *
-     * @return list<ValidationRule>
+     * @return list<ValidationRule|string>
      */
-    protected function typeRules(): array
+    protected function extraRules(string $field): array
     {
         return [];
+    }
+
+    /**
+     * 連結用的述詞要符合的規則。兩張連結表（documentation_technique、documentation_implementation）的主詞都是文件，
+     * 所以這裡文件是主詞端。
+     *
+     * @param  string  $link  techniques 或 implementations
+     * @return list<ValidationRule>
+     */
+    protected function linkRules(string $link): array
+    {
+        return [
+            new RelationFitsLinkedScopes(RelationFitsLinkedScopes::OWN_IS_SUBJECT, $link === 'techniques' ? Technique::class : Implementation::class),
+            new RelationIsNotDeprecated(null, $link),
+        ];
     }
 }

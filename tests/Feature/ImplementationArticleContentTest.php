@@ -117,6 +117,9 @@ class ImplementationArticleContentTest extends TestCase
     #[TestDox('作品加上文章內容後，讀取端點都不帶出內容，不分文章與專案的端點一字不差')]
     public function test_read_endpoints_never_return_the_content(bool $signedIn): void
     {
+        // 加上文章內容會更新作品的 updated_at；時間固定，前後比對才只看內容
+        $this->freezeSecond();
+        $this->implementation->touch();
         Technique::factory()->create();
         if ($signedIn) {
             $this->actingAsOwner();
@@ -139,7 +142,7 @@ class ImplementationArticleContentTest extends TestCase
         $this->assertSame($before, $after);
     }
 
-    #[TestDox('修改作品時送 body 或 article_content 都不會寫進文章內容，回應也不帶內容')]
+    #[TestDox('文章不能從作品的端點修改：回 409，文章內容不變，回應也不帶內容')]
     public function test_writing_an_implementation_neither_changes_nor_returns_the_content(): void
     {
         $this->actingAsOwner();
@@ -150,7 +153,7 @@ class ImplementationArticleContentTest extends TestCase
             'title' => '新標題',
             'body' => '蓋掉',
             'article_content' => ['body' => '蓋掉'],
-        ])->assertOk()->assertJsonPath('data.title', '新標題')->assertDontSee(self::MARKER)->assertJsonMissingPath('data.article_content');
+        ])->assertConflict()->assertDontSee(self::MARKER)->assertJsonMissingPath('data');
 
         $this->assertSame('  '.self::MARKER, $this->implementation->articleContent()->value('body'));
     }

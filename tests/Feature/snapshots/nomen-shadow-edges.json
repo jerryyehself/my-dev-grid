@@ -343,6 +343,13 @@
             "scope": "project",
             "url": "https://github.com/jerryyehself/business-card-generator",
             "maintain_status": true
+        },
+        {
+            "git_repo_id": null,
+            "title": "影子文章",
+            "scope": "work",
+            "url": null,
+            "maintain_status": false
         }
     ],
     "documentations": [
@@ -387,12 +394,6 @@
             "url": "https://github.com/memochou1993/nyan-profile",
             "scope": "repository",
             "status": 1
-        },
-        {
-            "title": "影子文章",
-            "url": null,
-            "scope": "post",
-            "status": 0
         }
     ],
     "technique_implementation": [
@@ -773,6 +774,14 @@
             "updated_at": "2026-11-01 03:17:00"
         },
         {
+            "technique": "Vue 3",
+            "implementation": "影子文章",
+            "relation": "techniqueDiscussedBy",
+            "last_seen_at": null,
+            "created_at": "2026-11-02 09:00:00",
+            "updated_at": "2026-11-02 09:00:00"
+        },
+        {
             "technique": "Vue",
             "implementation": "1264304513",
             "relation": "usedBy",
@@ -973,6 +982,14 @@
             "updated_at": "2026-11-01 03:17:00"
         },
         {
+            "technique": "laravel",
+            "implementation": "影子文章",
+            "relation": "techniqueDiscussedBy",
+            "last_seen_at": null,
+            "created_at": "2026-11-02 09:00:00",
+            "updated_at": "2026-11-02 09:00:00"
+        },
+        {
             "technique": "leetcode",
             "implementation": "832530394",
             "relation": "subjectOfProject",
@@ -1047,6 +1064,18 @@
     ],
     "entity_relations": [
         {
+            "entity_type": "implementation",
+            "subject": "影子文章",
+            "object": "1123193041",
+            "relation": "discussesProject"
+        },
+        {
+            "entity_type": "implementation",
+            "subject": "影子文章",
+            "object": "900001",
+            "relation": "discussesProject"
+        },
+        {
             "entity_type": "technique",
             "subject": "Bootstrap 5",
             "object": "Bootstrap",
@@ -1113,16 +1142,6 @@
             "documentation": "https://www.typescriptlang.org/docs/",
             "technique": "TypeScript",
             "relation": "specs"
-        },
-        {
-            "documentation": "影子文章",
-            "technique": "Vue 3",
-            "relation": "about"
-        },
-        {
-            "documentation": "影子文章",
-            "technique": "laravel",
-            "relation": "about"
         }
     ],
     "documentation_implementation": [
@@ -1130,16 +1149,6 @@
             "documentation": "https://github.com/memochou1993/nyan-profile",
             "implementation": "929886110",
             "relation": "isBasisFor"
-        },
-        {
-            "documentation": "影子文章",
-            "implementation": "1123193041",
-            "relation": "aboutProject"
-        },
-        {
-            "documentation": "影子文章",
-            "implementation": "900001",
-            "relation": "aboutProject"
         }
     ]
 }

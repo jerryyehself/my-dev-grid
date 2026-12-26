@@ -3,7 +3,6 @@
 namespace Tests\Feature;
 
 use App\Models\ArticleUnit;
-use App\Models\Documentation;
 use App\Models\Scope;
 use App\Models\Technique;
 use App\Services\ArticleSourceService;
@@ -13,6 +12,7 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\Concerns\CapturesSecurityEvents;
 use Tests\Concerns\FakesArticleSourceRepo;
+use Tests\Concerns\StoresArticlesEitherWay;
 use Tests\TestCase;
 
 /**
@@ -27,6 +27,7 @@ class ArticleSourceRepeatedImportTest extends TestCase
     use CapturesSecurityEvents;
     use FakesArticleSourceRepo;
     use RefreshDatabase;
+    use StoresArticlesEitherWay;
 
     protected function setUp(): void
     {
@@ -40,7 +41,6 @@ class ArticleSourceRepeatedImportTest extends TestCase
     #[TestDox('新增、覆蓋更新、連結的同一批原樣再送一次：回 409，什麼都不寫')]
     public function test_resubmitting_the_same_batch_writes_nothing(): void
     {
-        $post = Scope::where('name', 'post')->firstOrFail();
         Technique::factory()->create(['type' => Scope::where('name', 'framework')->value('id'), 'title' => 'Alpha']);
         $about = ['about_techniques' => '[alpha]'];
 
@@ -52,15 +52,11 @@ class ArticleSourceRepeatedImportTest extends TestCase
         $commit = $this->publishSourceFiles(['created.md' => $created, 'updated.md' => $updated, 'linked.md' => $linked]);
 
         // 已連結、站上改過內文（conflict），要覆蓋
-        $target = Documentation::factory()->create(['type' => $post->id, 'title' => '更新的文章', 'body' => "## 舊的一節 {#s1}\n\n舊版。\n"]);
-        $target->forceFill([
-            'source_repo' => $this->sourceRepo, 'source_key' => 'updated', 'source_path' => 'updated.md',
-            'source_blob_sha' => self::blobSha($oldUpdated), 'source_commit_sha' => $imported,
-            'source_body_hash' => ArticleSourceService::importedContentHash($target),
-        ])->save();
+        $target = $this->storeArticle(['title' => '更新的文章', 'body' => "## 舊的一節 {#s1}\n\n舊版。\n"])
+            ->importedFrom($this->sourceRepo, 'updated', 'updated.md', self::blobSha($oldUpdated), $imported);
         $target->forceFill(['body' => "## 舊的一節 {#s1}\n\n站上改過。\n"])->save();
         // 還沒連結、標題相同（possible_match），要連結
-        $legacy = Documentation::factory()->create(['type' => $post->id, 'title' => '既有文章', 'body' => "站上的版本。\n"]);
+        $legacy = $this->storeArticle(['title' => '既有文章', 'body' => "站上的版本。\n"]);
         $this->actingAsOwner();
 
         $listing = collect($this->getJson('/api/article-sources')->assertOk()->json('items'))->keyBy('key');
@@ -68,7 +64,7 @@ class ArticleSourceRepeatedImportTest extends TestCase
         $batch = [
             ['key' => 'created', 'expected_blob_sha' => self::blobSha($created), 'action' => 'create'],
             ['key' => 'updated', 'expected_blob_sha' => self::blobSha($updated), 'action' => 'update', 'overwrite_site_edits' => true, 'expected_site_version' => $listing['updated']['site_version']],
-            ['key' => 'linked', 'expected_blob_sha' => self::blobSha($linked), 'action' => 'link', 'documentation_id' => $legacy->id],
+            ['key' => 'linked', 'expected_blob_sha' => self::blobSha($linked), 'action' => 'link', 'article_id' => $legacy->id],
         ];
 
         $this->captureLogs();
@@ -76,7 +72,7 @@ class ArticleSourceRepeatedImportTest extends TestCase
         // 匯入兩篇、連結一篇各一筆，加上建 about 連結時的稽核紀錄
         $actions = array_map(fn ($event) => $event->context['action'], $this->securityEvents('authz_admin'));
         $this->assertSame(['import' => 2, 'link' => 1], array_intersect_key(array_count_values($actions), ['import' => 0, 'link' => 0]));
-        $createdId = $first->json('data.0.documentation_id');
+        $createdId = $first->json('data.0.article_id');
         $ids = [$createdId, $target->id, $legacy->id];
         $before = $this->snapshot($ids);
         // 前提：第一次真的寫了段落單位與 about 連結，後面「沒變」才有意義
@@ -92,7 +88,7 @@ class ArticleSourceRepeatedImportTest extends TestCase
 
         $this->assertSame(['items.0.action', 'items.1.action', 'items.2.action'], array_keys($second->json('errors')));
         $second->assertJsonMissingPath('unverified_commits');
-        $this->assertSame($before, $this->snapshot($ids));
+        $this->assertEquals($before, $this->snapshot($ids));
         $this->assertNoSecurityEvent('authz_admin');
     }
 
@@ -103,13 +99,12 @@ class ArticleSourceRepeatedImportTest extends TestCase
     private function snapshot(array $ids): array
     {
         return [
-            'documentations' => Documentation::withTrashed()->count(),
-            'rows' => Documentation::withTrashed()->whereIn('id', $ids)->orderBy('id')->get()
-                ->map(fn (Documentation $row) => ['updated_at' => $row->updated_at?->format('Y-m-d H:i:s')] + $row->only(['id', 'title', 'body', 'source_key', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash']))
-                ->all(),
+            'articles' => $this->articleCount(),
+            'rows' => DB::table('implementations')->whereIn('id', $ids)->orderBy('id')->get()->toArray(),
+            'contents' => DB::table('article_contents')->orderBy('implementation_id')->get()->toArray(),
             'article_units' => ArticleUnit::count(),
             'units' => ArticleUnit::orderBy('id')->get()->toArray(),
-            'about_links' => DB::table('documentation_technique')->count() + DB::table('documentation_implementation')->count(),
+            'about_links' => DB::table('technique_implementation')->count() + DB::table('entity_relations')->count(),
         ];
     }
 

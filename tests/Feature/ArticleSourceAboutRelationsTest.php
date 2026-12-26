@@ -25,7 +25,8 @@ use Tests\TestCase;
  *
  * 規則：只新增不刪除、重複匯入不重複、後台加的連結不動、對不上的名稱只警告不自動建立。
  * 技術與專案走不同的連結表與述詞，需要兩邊都測的行為用 `kinds()` 各跑一遍。
- * 用 `$this->seed()` 種出真正的分類與述詞：連結的分類檢查要靠 `post` 在 `Documentation` 底下才會過。
+ * 匯入的新文章存成作品，連結記在作品的連結表；文章還存成文件時的連結表另外測。
+ * 用 `$this->seed()` 種出真正的分類與述詞：連結的分類檢查要靠 `work` 在 `Implementation` 底下才會過。
  */
 class ArticleSourceAboutRelationsTest extends TestCase
 {
@@ -33,10 +34,18 @@ class ArticleSourceAboutRelationsTest extends TestCase
     use FakesArticleSourceRepo;
     use RefreshDatabase;
 
-    /** 種類 => [front matter 欄位, 連結表, 連結表裡實體的欄位, 述詞, 實體掛的分類, 另一種的述詞] */
+    /** 種類 => [front matter 欄位, 連結表, 連結表裡實體的欄位, 述詞, 實體掛的分類, 後台可能另外選的述詞] */
     private const KINDS = [
-        'technique' => ['about_techniques', 'documentation_technique', 'technique_id', 'about', 'framework', 'aboutProject'],
-        'project' => ['about_projects', 'documentation_implementation', 'implementation_id', 'aboutProject', 'project', 'about'],
+        'technique' => ['about_techniques', 'technique_implementation', 'technique_id', 'techniqueDiscussedBy', 'framework', 'usedBy'],
+        'project' => ['about_projects', 'entity_relations', 'object_id', 'discussesProject', 'project', 'influencesProject'],
+    ];
+
+    /** 連結表 => 裡面文章的欄位 */
+    private const ARTICLE_COLUMNS = [
+        'technique_implementation' => 'implementation_id',
+        'entity_relations' => 'subject_id',
+        'documentation_technique' => 'documentation_id',
+        'documentation_implementation' => 'documentation_id',
     ];
 
     private Scope $post;
@@ -73,7 +82,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
         $this->assertSame([], $response->json('data.0.warnings'));
-        $id = $response->json('data.0.documentation_id');
+        $id = $response->json('data.0.article_id');
         $this->assertSame(
             [$first->id => Relation::where('name', $predicate)->value('id'), $second->id => Relation::where('name', $predicate)->value('id')],
             $this->links($table, $column, $id),
@@ -90,9 +99,9 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $commit = $this->publishSourceFiles(['a.md' => $content]);
         $this->actingAsOwner();
 
-        $id = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk()->json('data.0.article_id');
 
-        $this->assertEqualsCanonicalizing([$plain->id, $v3->id], array_keys($this->links('documentation_technique', 'technique_id', $id)));
+        $this->assertEqualsCanonicalizing([$plain->id, $v3->id], array_keys($this->links('technique_implementation', 'technique_id', $id)));
     }
 
     #[DataProvider('kinds')]
@@ -113,7 +122,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
             ->assertJsonPath('data.0.warnings.0.line', null);
         $this->assertStringContainsString('Missing', $response->json('data.0.warnings.0.message'));
         $this->assertSame($count, $this->modelCount($kind));
-        $this->assertSame([$known->id], array_keys($this->links($table, $column, $response->json('data.0.documentation_id'))));
+        $this->assertSame([$known->id], array_keys($this->links($table, $column, $response->json('data.0.article_id'))));
     }
 
     #[DataProvider('kinds')]
@@ -130,7 +139,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
         $response->assertJsonPath('data.0.warnings.0.code', 'about_ambiguous');
-        $this->assertSame([], $this->links($table, $column, $response->json('data.0.documentation_id')));
+        $this->assertSame([], $this->links($table, $column, $response->json('data.0.article_id')));
     }
 
     #[DataProvider('kinds')]
@@ -146,7 +155,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
         $response->assertJsonPath('data.0.warnings.0.code', 'about_not_found');
-        $this->assertSame([], $this->links($table, $column, $response->json('data.0.documentation_id')));
+        $this->assertSame([], $this->links($table, $column, $response->json('data.0.article_id')));
     }
 
     #[TestDox('對到已停用的技術時，連到改用對象（Procfile → Heroku）；只停用沒有改用對象的警告、不連')]
@@ -165,7 +174,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
 
         $response->assertJsonCount(1, 'data.0.warnings')->assertJsonPath('data.0.warnings.0.code', 'about_deprecated');
         $this->assertStringContainsString('Hack', $response->json('data.0.warnings.0.message'));
-        $this->assertSame([$heroku->id], array_keys($this->links('documentation_technique', 'technique_id', $response->json('data.0.documentation_id'))));
+        $this->assertSame([$heroku->id], array_keys($this->links('technique_implementation', 'technique_id', $response->json('data.0.article_id'))));
     }
 
     #[TestDox('同名的兩筆裡一筆已停用、改用另一筆時，不算對上不只一筆')]
@@ -181,7 +190,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
         $this->assertSame([], $response->json('data.0.warnings'));
-        $this->assertSame([$kept->id], array_keys($this->links('documentation_technique', 'technique_id', $response->json('data.0.documentation_id'))));
+        $this->assertSame([$kept->id], array_keys($this->links('technique_implementation', 'technique_id', $response->json('data.0.article_id'))));
     }
 
     #[DataProvider('kinds')]
@@ -193,8 +202,8 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $v1 = self::article('post-a', '文章', "第一版。\n", [$field => '[Alpha]']);
         $commit1 = $this->publishSourceFiles(['a.md' => $v1]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.documentation_id');
-        $before = DB::table($table)->where('documentation_id', $id)->get()->all();
+        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.article_id');
+        $before = DB::table($table)->where(self::ARTICLE_COLUMNS[$table], $id)->get()->all();
         $this->assertCount(1, $before);
 
         foreach (['第二版。', '第三版。'] as $body) {
@@ -203,7 +212,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
             $this->import([$this->item('post-a', $next, 'update')], $commit)->assertOk()->assertJsonPath('data.0.warnings', []);
         }
 
-        $this->assertEquals($before, DB::table($table)->where('documentation_id', $id)->get()->all());
+        $this->assertEquals($before, DB::table($table)->where(self::ARTICLE_COLUMNS[$table], $id)->get()->all());
         $this->assertSame([$target->id => Relation::where('name', $predicate)->value('id')], $this->links($table, $column, $id));
     }
 
@@ -218,10 +227,10 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $v1 = self::article('post-a', '文章', "第一版。\n", [$field => '[Imported]']);
         $commit1 = $this->publishSourceFiles(['a.md' => $v1]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.documentation_id');
-        // 後台加的連結：用另一個述詞（技術用 specs、專案用 documents）
-        $editorPredicate = Relation::where('name', $kind === 'technique' ? 'specs' : 'documents')->value('id');
-        $this->relationOf(Documentation::findOrFail($id), $kind)->attach($byEditor->id, ['relation_id' => $editorPredicate]);
+        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.article_id');
+        // 後台加的連結：用另一個述詞
+        $editorPredicate = Relation::where('name', self::KINDS[$kind][5])->value('id');
+        $this->relationOf(Implementation::findOrFail($id), $kind)->attach($byEditor->id, ['relation_id' => $editorPredicate]);
 
         foreach ([[$field => '[]'], [], [$field => '[Imported, Late]']] as $extra) {
             $next = self::article('post-a', '文章', '第'.count($extra).'版。'."\n", $extra);
@@ -249,9 +258,9 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $v1 = self::article('post-a', '文章', "第一版。\n");
         $commit1 = $this->publishSourceFiles(['a.md' => $v1]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.documentation_id');
-        $editorPredicate = Relation::where('name', $kind === 'technique' ? 'specs' : 'documents')->value('id');
-        $this->relationOf(Documentation::findOrFail($id), $kind)->attach($target->id, ['relation_id' => $editorPredicate]);
+        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.article_id');
+        $editorPredicate = Relation::where('name', self::KINDS[$kind][5])->value('id');
+        $this->relationOf(Implementation::findOrFail($id), $kind)->attach($target->id, ['relation_id' => $editorPredicate]);
         $v2 = self::article('post-a', '文章', "第二版。\n", [$field => '[Alpha]']);
         $commit2 = $this->publishSourceFiles(['a.md' => $v2]);
 
@@ -259,7 +268,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
 
         $this->assertSame([$target->id => $editorPredicate], $this->links($table, $column, $id));
         // 後台編輯器一次送一整份清單；每個技術只能有一條連結，否則這裡會撞到連結表的唯一約束
-        $this->putJson("/api/documentations/{$id}", [
+        $this->putJson("/api/articles/{$id}", [
             'type' => $this->post->id,
             'title' => '文章',
             self::payloadKey($kind) => [['id' => $target->id, 'relation_id' => $editorPredicate]],
@@ -274,17 +283,17 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $content = self::article('post-a', '文章', extra: ['about_techniques' => '[Alpha]', 'about_projects' => '[Beta]']);
         $commit = $this->publishSourceFiles(['a.md' => $content]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk()->json('data.0.article_id');
 
-        $this->putJson("/api/documentations/{$id}", [
+        $this->putJson("/api/articles/{$id}", [
             'type' => $this->post->id,
             'title' => '文章',
-            'techniques' => [['id' => $technique->id, 'relation_id' => Relation::where('name', 'about')->value('id')]],
-            'implementations' => [['id' => $project->id, 'relation_id' => Relation::where('name', 'aboutProject')->value('id')]],
+            'techniques' => [['id' => $technique->id, 'relation_id' => Relation::where('name', 'techniqueDiscussedBy')->value('id')]],
+            'implementations' => [['id' => $project->id, 'relation_id' => Relation::where('name', 'discussesProject')->value('id')]],
         ])->assertOk();
 
-        $this->assertCount(1, $this->links('documentation_technique', 'technique_id', $id));
-        $this->assertCount(1, $this->links('documentation_implementation', 'implementation_id', $id));
+        $this->assertCount(1, $this->links('technique_implementation', 'technique_id', $id));
+        $this->assertCount(1, $this->links('entity_relations', 'object_id', $id));
     }
 
     #[DataProvider('kinds')]
@@ -301,7 +310,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
 
         // 專案只比對專案，分類不對的實作一開始就不是候選
         $response->assertJsonPath('data.0.warnings.0.code', $kind === 'technique' ? 'about_scope_mismatch' : 'about_not_found');
-        $this->assertSame([], $this->links($table, $column, $response->json('data.0.documentation_id')));
+        $this->assertSame([], $this->links($table, $column, $response->json('data.0.article_id')));
     }
 
     #[TestDox('專案名稱只比對專案：同名的作品（例如文章）不會被連到，也不會讓專案變成對上不只一筆')]
@@ -324,7 +333,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $this->assertStringContainsString('OnlyWork', $response->json('data.0.warnings.0.message'));
         $this->assertEqualsCanonicalizing(
             [$shared->id, $nested->id],
-            array_keys($this->links('documentation_implementation', 'implementation_id', $response->json('data.0.documentation_id'))),
+            array_keys($this->links('entity_relations', 'object_id', $response->json('data.0.article_id'))),
         );
     }
 
@@ -362,8 +371,29 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
         $response->assertJsonPath('data.0.warnings.0.code', 'about_predicate_missing');
-        $this->assertSame([], $this->links($table, $column, $response->json('data.0.documentation_id')));
-        $this->assertSame('文章', Documentation::findOrFail($response->json('data.0.documentation_id'))->title);
+        $this->assertSame([], $this->links($table, $column, $response->json('data.0.article_id')));
+        $this->assertSame('文章', Implementation::findOrFail($response->json('data.0.article_id'))->title);
+    }
+
+    #[TestDox('還存成文件的文章更新時，連結記在文件的連結表、用文件的述詞')]
+    public function test_updating_an_article_stored_as_a_document_links_from_the_document(): void
+    {
+        $technique = $this->target('technique', 'Alpha');
+        $project = $this->target('project', 'Beta');
+        $content = self::article('post-a', '文章', "第二版。\n", ['about_techniques' => '[Alpha]', 'about_projects' => '[Beta]']);
+        $commit = $this->publishSourceFiles(['a.md' => $content]);
+        $documentation = Documentation::factory()->create(['type' => $this->post->id, 'body' => "第一版。\n"]);
+        $documentation->forceFill([
+            'source_repo' => $this->sourceRepo, 'source_key' => 'post-a', 'source_path' => 'a.md',
+            'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => ArticleSourceService::importedContentHash($documentation),
+        ])->save();
+        $this->actingAsOwner();
+
+        $this->import([$this->item('post-a', $content, 'update')], $commit)->assertOk()->assertJsonPath('data.0.warnings', []);
+
+        $this->assertSame([$technique->id => Relation::where('name', 'about')->value('id')], $this->links('documentation_technique', 'technique_id', $documentation->id));
+        $this->assertSame([$project->id => Relation::where('name', 'aboutProject')->value('id')], $this->links('documentation_implementation', 'implementation_id', $documentation->id));
+        $this->assertSame(0, DB::table('technique_implementation')->count() + DB::table('entity_relations')->count());
     }
 
     #[TestDox('連結（link）不讀內容，所以不建立 about 連結')]
@@ -402,9 +432,9 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $this->assertSame(['about_not_found'], array_column($response->json('data.0.warnings'), 'code'));
         $this->assertSame([], $response->json('data.1.warnings'));
         $this->assertSame([], $response->json('data.2.warnings'));
-        $this->assertSame([$alpha->id], array_keys($this->links('documentation_technique', 'technique_id', $response->json('data.0.documentation_id'))));
-        $this->assertSame([$beta->id], array_keys($this->links('documentation_implementation', 'implementation_id', $response->json('data.1.documentation_id'))));
-        $this->assertSame([], $this->links('documentation_technique', 'technique_id', $response->json('data.2.documentation_id')));
+        $this->assertSame([$alpha->id], array_keys($this->links('technique_implementation', 'technique_id', $response->json('data.0.article_id'))));
+        $this->assertSame([$beta->id], array_keys($this->links('entity_relations', 'object_id', $response->json('data.1.article_id'))));
+        $this->assertSame([], $this->links('technique_implementation', 'technique_id', $response->json('data.2.article_id')));
     }
 
     #[TestDox('寫入連結時記一筆 sync 稽核紀錄，只含連到哪些 id，沒有新連結就不記')]
@@ -416,7 +446,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
         $user = $this->actingAsOwner();
         $this->captureLogs();
 
-        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('post-a', $v1, 'create')], $commit1)->assertOk()->json('data.0.article_id');
 
         $syncs = $this->syncEvents();
         $this->assertCount(1, $syncs);
@@ -424,7 +454,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
             'event' => 'authz_admin',
             'user_id' => $user->id,
             'action' => 'sync',
-            'object' => 'documentation',
+            'object' => 'implementation',
             'object_id' => $id,
             'relation' => 'techniques',
             'attached' => [$alpha->id],
@@ -451,8 +481,8 @@ class ArticleSourceAboutRelationsTest extends TestCase
             'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => ArticleSourceService::importedContentHash($documentation),
         ])->save();
         $this->actingAsOwner();
-        // 所有事前檢查都會過；第一項 update 把連結寫完之後，第二項 create 才查 post 分類，查不到整批失敗
-        $this->post->delete();
+        // 所有事前檢查都會過；第一項 update 把連結寫完之後，第二項 create 才查 work 分類，查不到整批失敗
+        Scope::where('name', 'work')->sole()->delete();
         $this->captureLogs();
 
         $this->import([$this->item('post-a', $updated, 'update'), $this->item('post-b', $created, 'create')], $commit)
@@ -476,7 +506,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
             ->assertJsonPath('items.0.status', 'invalid')
             ->assertJsonPath('items.0.reason', 'about_projects_invalid');
         $this->import([$this->item('post-a', $content, 'create')], $commit)->assertConflict();
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, Documentation::count() + Implementation::count());
     }
 
     private function target(string $kind, string $title, ?int $type = null, ?string $version = null): Model
@@ -490,12 +520,12 @@ class ArticleSourceAboutRelationsTest extends TestCase
 
     private function modelCount(string $kind): int
     {
-        return $kind === 'technique' ? Technique::withTrashed()->count() : Implementation::withTrashed()->count();
+        return $kind === 'technique' ? Technique::withTrashed()->count() : Implementation::withTrashed()->exceptArticles()->count();
     }
 
-    private function relationOf(Documentation $documentation, string $kind)
+    private function relationOf(Implementation $article, string $kind)
     {
-        return $kind === 'technique' ? $documentation->techniques() : $documentation->implementations();
+        return $kind === 'technique' ? $article->techniques() : $article->articleProjects();
     }
 
     private static function payloadKey(string $kind): string
@@ -504,9 +534,11 @@ class ArticleSourceAboutRelationsTest extends TestCase
     }
 
     /** @return array<int, int> 實體 id => 述詞 id */
-    private function links(string $table, string $column, int $documentationId): array
+    private function links(string $table, string $column, int $articleId): array
     {
-        return DB::table($table)->where('documentation_id', $documentationId)->pluck('relation_id', $column)->map(fn ($id) => (int) $id)->all();
+        return DB::table($table)->where(self::ARTICLE_COLUMNS[$table], $articleId)
+            ->when($table === 'entity_relations', fn ($query) => $query->where('entity_type', 'implementation'))
+            ->pluck('relation_id', $column)->map(fn ($id) => (int) $id)->all();
     }
 
     /** @return list<MessageLogged> */

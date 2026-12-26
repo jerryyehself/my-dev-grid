@@ -54,9 +54,10 @@ class ArticleSourceException extends RuntimeException
         return new self("文章來源的 {$setting} 設定格式不正確。", 503, 'misconfigured');
     }
 
-    public static function postScopeMissing(): self
+    public static function articleScopeMissing(): self
     {
-        return new self('找不到名稱為 post 的分類，無法建立文章。', 503, 'post_scope_missing');
+        // reason 是既有的公開代碼，用戶端可能認它，分類換了名稱也不改
+        return new self('找不到名稱為 work 的分類，無法建立文章。', 503, 'post_scope_missing');
     }
 
     public static function unreachable(): self
