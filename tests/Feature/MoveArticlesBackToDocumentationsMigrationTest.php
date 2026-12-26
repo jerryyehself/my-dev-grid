@@ -241,12 +241,33 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
         );
     }
 
-    #[TestDox('照說明處理兩種連結之後可以再搬，補回來的連結跟原本相同')]
+    #[TestDox('搬完後加的三種連結，退回再搬都還在，述詞與時間相同')]
+    public function test_every_link_the_api_can_add_survives_the_second_move(): void
+    {
+        $this->buildMovedArticles();
+        DB::table('technique_implementation')->insert(['implementation_id' => 26, 'technique_id' => 9002, 'relation_id' => $this->predicates['techniqueDiscussedBy'], 'created_at' => '2027-01-04 00:00:00', 'updated_at' => '2027-01-05 00:00:00']);
+        $this->link(26, 3, 'discussesProject');
+        $this->link(25, 3, 'influencesProject');
+        $this->link(23, 1, 'influencesProject'); // 這篇已經用 discussesProject 連到同一個專案
+        $first = $this->worksSnapshot();
+        $this->reverseMigration()->up();
+        $this->assertSame(
+            [[12, 1], [14, 3]],
+            DB::table('documentation_implementation')->where('relation_id', $this->predicates['influences'])->orderBy('documentation_id')->get()->map(fn (object $row) => [$row->documentation_id, $row->implementation_id])->all(),
+        );
+
+        $migration = $this->moveMigration();
+        $migration->expectedLinks = ['about' => 18, 'aboutProject' => 3, 'influences' => 2, 'references' => 148];
+        $migration->up();
+
+        $this->assertSame($first, $this->worksSnapshot());
+    }
+
+    #[TestDox('文章引用文章的連結，照說明處理之後可以再搬，結果相同')]
     public function test_links_between_articles_survive_the_documented_second_move(): void
     {
         $this->buildMovedArticles();
         $this->link(23, 24, 'referencesWork');
-        $this->link(25, 3, 'influencesProject');
         $first = $this->worksSnapshot();
         $this->reverseMigration()->up();
         try {
@@ -254,16 +275,13 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
             $this->fail('應該停下來');
         } catch (RuntimeException $e) {
             $this->assertStringContainsString('有別的文件連到這幾篇文章：13', $e->getMessage());
-            $this->assertStringContainsString('有 aboutProject 以外的連結，沒有對應的新述詞，文章：14', $e->getMessage());
         }
 
         DB::table('entity_relations')->where(['entity_type' => 'documentation', 'subject_id' => 12, 'object_id' => 13])->delete();
-        DB::table('documentation_implementation')->where('relation_id', $this->predicates['influences'])->delete();
         $this->moveMigration()->up();
-        $restored = array_intersect_key($this->predicates, ['referencesWork' => true, 'influencesProject' => true]);
         foreach (DB::table('article_moves')->pluck('reverted') as $reverted) {
             foreach (json_decode($reverted, true)['entity_relations'] as $row) {
-                if (in_array($row['relation_id'], $restored, true)) {
+                if ($row['relation_id'] === $this->predicates['referencesWork']) {
                     DB::table('entity_relations')->insert(array_diff_key($row, ['id' => true]));
                 }
             }

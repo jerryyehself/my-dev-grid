@@ -184,7 +184,7 @@ trait BuildsArticlesToMove
     {
         $migration = require $this->movePath();
         // 測試的資料是固定的：之後再搬一次而改了條數、多了文章，不影響這裡
-        $migration->expectedLinks = ['about' => 17, 'aboutProject' => 2, 'references' => 148];
+        $migration->expectedLinks = ['about' => 17, 'aboutProject' => 2, 'influences' => 0, 'references' => 148];
         $migration->articles = array_intersect_key($migration->articles, array_flip(range(12, 22)));
         $migration->articles[21][1] = 'sha256:'.hash('sha256', self::DRAFT_KEY);
 

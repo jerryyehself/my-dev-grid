@@ -230,10 +230,11 @@ class MoveArticlesFromDocumentationsToImplementationsMigrationTest extends TestC
         yield '少一條談到技術的連結' => [fn () => DB::table('documentation_technique')->where(['documentation_id' => 14])->delete(), 'about 預期 17 條，實際 16 條'];
         yield '多一條談到技術的連結' => [fn (self $test) => DB::table('documentation_technique')->insert(['documentation_id' => 16, 'technique_id' => 9001, 'relation_id' => $test->predicates['about']]), 'about 預期 17 條，實際 18 條'];
         yield '少一條談到專案的連結' => [fn () => DB::table('documentation_implementation')->where('documentation_id', 12)->delete(), 'aboutProject 預期 2 條，實際 1 條'];
+        yield '多一條專案採用的連結' => [fn (self $test) => DB::table('documentation_implementation')->insert(['documentation_id' => 14, 'implementation_id' => 3, 'relation_id' => $test->predicates['influences']]), 'influences 預期 0 條，實際 1 條'];
         yield '多一條引用' => [fn (self $test) => $test->insertEntityRelation('documentation', 12, 170, 'references'), 'references 預期 148 條，實際 149 條'];
 
         yield '用別的述詞連到技術' => [fn (self $test) => DB::table('documentation_technique')->insert(['documentation_id' => 14, 'technique_id' => 9002, 'relation_id' => $test->predicates['specs']]), '有 about 以外的連結，沒有對應的新述詞，文章：14'];
-        yield '用別的述詞連到專案' => [fn (self $test) => DB::table('documentation_implementation')->insert(['documentation_id' => 14, 'implementation_id' => 3, 'relation_id' => $test->predicates['influences']]), '有 aboutProject 以外的連結，沒有對應的新述詞，文章：14'];
+        yield '用別的述詞連到專案' => [fn (self $test) => DB::table('documentation_implementation')->insert(['documentation_id' => 14, 'implementation_id' => 3, 'relation_id' => $test->predicates['isBasisFor']]), '有 aboutProject、influences 以外的連結，沒有對應的新述詞，文章：14'];
         yield '用別的述詞連到文件' => [fn (self $test) => $test->insertEntityRelation('documentation', 14, 170, 'isReferencedBy'), '有 references 以外的連結，沒有對應的新述詞，文章：14'];
         yield '已刪除的文章用別的述詞' => [fn (self $test) => DB::table('documentation_technique')->insert(['documentation_id' => 7, 'technique_id' => 9002, 'relation_id' => $test->predicates['specs']]), '沒有對應的新述詞，文章：7'];
         yield '引用的文件已經不在' => [fn (self $test) => $test->insertEntityRelation('documentation', 7, 99999, 'references'), '引用的文件已經不在，文章：7'];
@@ -276,9 +277,10 @@ class MoveArticlesFromDocumentationsToImplementationsMigrationTest extends TestC
         yield '內容沒寫進去' => ['article_contents', 'INSERT', 'DELETE FROM article_contents WHERE implementation_id = 25', '文章 14 搬過去的'];
         yield '標題不同' => ['implementations', 'INSERT', "UPDATE implementations SET title = 'x' WHERE id = NEW.id AND id = 25", '文章 14 搬過去的 title 跟原本不同'];
         yield '草稿變成公開' => ['implementations', 'INSERT', 'UPDATE implementations SET is_visible = true WHERE id = NEW.id AND id = 32', '文章 21 搬過去的公開狀態不對'];
-        yield '少一條技術連結' => ['technique_implementation', 'INSERT', 'DELETE FROM technique_implementation WHERE implementation_id = 25', 'about 的連結搬過去的跟原本不同'];
-        yield '專案連結的時間不同' => ['entity_relations', 'INSERT', "UPDATE entity_relations SET created_at = NULL WHERE entity_type = 'implementation'", 'aboutProject 的連結搬過去的跟原本不同'];
-        yield '少一條引用' => ['documentation_implementation', 'INSERT', 'DELETE FROM documentation_implementation WHERE implementation_id = 25', 'references 的連結搬過去的跟原本不同'];
+        yield '少一條技術連結' => ['technique_implementation', 'INSERT', 'DELETE FROM technique_implementation WHERE implementation_id = 25', 'technique_implementation 的連結搬過去的跟原本不同'];
+        yield '專案連結的時間不同' => ['entity_relations', 'INSERT', "UPDATE entity_relations SET created_at = NULL WHERE entity_type = 'implementation'", 'entity_relations 的連結搬過去的跟原本不同'];
+        yield '專案連結的述詞不同' => ['entity_relations', 'INSERT', "UPDATE entity_relations SET relation_id = (SELECT id FROM relations WHERE name = 'influencesProject') WHERE entity_type = 'implementation'", 'entity_relations 的連結搬過去的跟原本不同'];
+        yield '少一條引用' => ['documentation_implementation', 'INSERT', 'DELETE FROM documentation_implementation WHERE implementation_id = 25', 'documentation_implementation 的連結搬過去的跟原本不同'];
         yield '單位兩欄都空' => ['nomens', 'UPDATE', 'UPDATE article_units SET implementation_id = NULL WHERE implementation_id = 25', '有段落單位不屬於任何文章'];
     }
 

@@ -76,10 +76,11 @@ return new class extends Migration
      *
      * @var array<string, int>
      */
-    public const EXPECTED_LINKS = ['about' => 17, 'aboutProject' => 2, 'references' => 148];
+    public const EXPECTED_LINKS = ['about' => 17, 'aboutProject' => 2, 'influences' => 0, 'references' => 148];
 
     /**
-     * 文章的三種連結：舊述詞 => 從哪裡搬到哪裡。位置是 [連結表, 文章那一欄, 另一端那一欄, 其他固定的欄位]。
+     * 文章的四種連結：舊述詞 => 從哪裡搬到哪裡。位置是 [連結表, 文章那一欄, 另一端那一欄, 其他固定的欄位]。
+     * 述詞有對應的只有這四對；用別的述詞連的沒有地方搬，會停下來。
      *
      * @var array<string, array{from: array{0: string, 1: string, 2: string, 3: array<string, string>}, to: array{0: string, 1: string, 2: string, 3: array<string, string>}, predicate: string}>
      */
@@ -93,6 +94,11 @@ return new class extends Migration
             'from' => ['documentation_implementation', 'documentation_id', 'implementation_id', []],
             'to' => ['entity_relations', 'subject_id', 'object_id', ['entity_type' => 'implementation']],
             'predicate' => 'discussesProject',
+        ],
+        'influences' => [
+            'from' => ['documentation_implementation', 'documentation_id', 'implementation_id', []],
+            'to' => ['entity_relations', 'subject_id', 'object_id', ['entity_type' => 'implementation']],
+            'predicate' => 'influencesProject',
         ],
         'references' => [
             'from' => ['entity_relations', 'subject_id', 'object_id', ['entity_type' => 'documentation']],
@@ -258,16 +264,19 @@ return new class extends Migration
         }
 
         foreach (self::LINKS as $name => $link) {
-            $relationId = $this->predicateIds()[$name] ?? 0;
-            $other = $this->rows($link['from'], $ids)->where('relation_id', '!=', $relationId)->pluck($link['from'][1])->unique();
-            if ($other->isNotEmpty()) {
-                $problems[] = "{$link['from'][0]} 有 {$name} 以外的連結，沒有對應的新述詞，文章：{$list($other)}";
-            }
             if ($production) {
+                $relationId = $this->predicateIds()[$name] ?? 0;
                 $count = $this->rows($link['from'], array_keys($this->articles))->where('relation_id', $relationId)->count();
                 if ($count !== $this->expectedLinks[$name]) {
                     $problems[] = "{$name} 預期 ".$this->expectedLinks[$name]." 條，實際 {$count} 條";
                 }
+            }
+        }
+        foreach ($this->places('from') as $place) {
+            $names = array_keys(array_filter(self::LINKS, fn (array $link) => $link['from'] === $place));
+            $other = $this->rows($place, $ids)->whereNotIn('relation_id', array_intersect_key($this->predicateIds(), array_flip($names)))->pluck($place[1])->unique();
+            if ($other->isNotEmpty()) {
+                $problems[] = "{$place[0]} 有 ".implode('、', $names)." 以外的連結，沒有對應的新述詞，文章：{$list($other)}";
             }
         }
         $cited = DB::table('entity_relations')->where('entity_type', 'documentation')->whereIn('object_id', $ids)->distinct()->pluck('object_id');
@@ -388,28 +397,35 @@ return new class extends Migration
 
     /**
      * @param  array<int, int>  $ids  舊編號 => 新編號
-     * @return array<string, list<array<int, mixed>>> 述詞 => 搬之前的連結（`pairs()` 的形狀）
+     * @return array<string, list<array<int, mixed>>> 搬到哪張連結表 => 搬過去應該有的連結（`pairs()` 的形狀）
      */
     private function moveLinks(array $ids): array
     {
         // 先全部讀出來：連到專案的與連到文件的互換連結表，邊讀邊寫會讀到剛寫進去的
-        $before = array_map(fn (array $link) => $this->rows($link['from'], array_keys($ids)), self::LINKS);
+        $predicateIds = $this->predicateIds();
+        $before = [];
+        foreach (self::LINKS as $name => $link) {
+            $before[$name] = $this->rows($link['from'], array_keys($ids))->where('relation_id', $predicateIds[$name]);
+        }
 
-        $pairs = [];
+        $moved = [];
         foreach (self::LINKS as $name => $link) {
             [, $oldArticle, $oldOther] = $link['from'];
             [$table, $article, $other, $extra] = $link['to'];
-            DB::table($table)->insert($before[$name]->map(fn (object $row) => $extra + [
+            $rows = $before[$name]->map(fn (object $row) => $extra + [
                 $article => $ids[$row->$oldArticle],
                 $other => $row->$oldOther,
-                'relation_id' => $this->predicateIds()[$link['predicate']],
+                'relation_id' => $predicateIds[$link['predicate']],
                 'created_at' => $row->created_at,
                 'updated_at' => $row->updated_at,
-            ])->all());
-            $pairs[$name] = $this->pairs($before[$name], $link['from'], $ids);
+            ])->values();
+            DB::table($table)->insert($rows->all());
+            $moved[$table] = [...$moved[$table] ?? [], ...$rows->map(fn (array $row) => (object) $row)];
         }
 
-        return $pairs;
+        return collect($this->places('to'))
+            ->mapWithKeys(fn (array $place) => [$place[0] => $this->pairs(collect($moved[$place[0]]), $place)])
+            ->all();
     }
 
     /** @param  array<int, int>  $ids */
@@ -429,7 +445,7 @@ return new class extends Migration
      *
      * @param  Collection<int, object>  $articles
      * @param  array<int, int>  $ids
-     * @param  array<string, list<array<int, mixed>>>  $links
+     * @param  array<string, list<array<int, mixed>>>  $links  連結表 => 應該有的連結
      */
     private function verify(Collection $articles, array $ids, array $links): void
     {
@@ -450,9 +466,9 @@ return new class extends Migration
             }
         }
 
-        foreach (self::LINKS as $name => $link) {
-            if ($this->pairs($this->rows($link['to'], $ids), $link['to']) !== $links[$name]) {
-                throw new RuntimeException("搬移文章：{$name} 的連結搬過去的跟原本不同，全部取消");
+        foreach ($this->places('to') as $place) {
+            if ($this->pairs($this->rows($place, $ids), $place) !== $links[$place[0]]) {
+                throw new RuntimeException("搬移文章：{$place[0]} 的連結搬過去的跟原本不同，全部取消");
             }
         }
 
@@ -482,6 +498,17 @@ return new class extends Migration
     }
 
     /**
+     * LINKS 用到的位置，不重複；兩種述詞可以在同一個位置。
+     *
+     * @param  'from'|'to'  $side
+     * @return list<array{0: string, 1: string, 2: string, 3: array<string, string>}>
+     */
+    private function places(string $side): array
+    {
+        return array_values(array_unique(array_column(self::LINKS, $side), SORT_REGULAR));
+    }
+
+    /**
      * 這幾篇文章在某個位置的連結。
      *
      * @param  array{0: string, 1: string, 2: string, 3: array<string, string>}  $place  LINKS 的 `from` 或 `to`
@@ -496,19 +523,18 @@ return new class extends Migration
     }
 
     /**
-     * 連結化成 [文章, 另一端, 建立時間, 更新時間]，搬之前與搬之後才比得起來。
+     * 連結化成 [文章, 另一端, 述詞, 建立時間, 更新時間] 再排序，預期的與實際的才比得起來。
      *
      * @param  Collection<int, object>  $rows
      * @param  array{0: string, 1: string, 2: string, 3: array<string, string>}  $place
-     * @param  array<int, int>|null  $ids  有給就把舊編號換成新編號
      * @return list<array<int, mixed>>
      */
-    private function pairs(Collection $rows, array $place, ?array $ids = null): array
+    private function pairs(Collection $rows, array $place): array
     {
         [, $article, $other] = $place;
 
         return $rows
-            ->map(fn (object $row) => [$ids[$row->$article] ?? $row->$article, $row->$other, $row->created_at, $row->updated_at])
+            ->map(fn (object $row) => [$row->$article, $row->$other, $row->relation_id, $row->created_at, $row->updated_at])
             ->sort()
             ->values()
             ->all();
