@@ -10,7 +10,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
  * 文章專屬的內容（`article_contents` 表）：作品（`implementations`）有這一列，就是文章。
  *
  * 主鍵就是作品的 id，一個作品最多一列；作品真的刪掉（force delete）時跟著刪，軟刪除不影響。
- * 目前只有讀取會看這張表（文章的端點由 `ArticleReader` 讀），還沒有程式寫入，文章仍然存在 `documentations`。
+ * 目前只有讀取會看這張表（`Implementation::isArticle()` 看有沒有這一列，文章的端點由 `ArticleReader` 讀），還沒有程式寫入，
+ * 文章仍然存在 `documentations`。
  *
  * - `body` 是 Markdown 原文，逐字存取，不要 trim 或換行轉換；不可為 NULL，沒有內文存空字串。
  * - 日期欄位不轉型，跟 `Documentation` 一樣取出資料庫的字串。

@@ -28,17 +28,12 @@ class TechniqueController extends Controller
 
     #[Endpoint(
         title: '列出技術',
-        description: '回傳所有技術，依標題排序，每筆含所屬分類，以及連到它的實作與文章各有幾條連結。未登入時，連結數不含設為不公開的實作與草稿。',
+        description: '回傳所有技術，依標題排序，每筆含所屬分類，以及連到它的實作（不含文章）與文章各有幾條連結。未登入時，連結數不含設為不公開的實作與草稿。',
     )]
     public function index()
     {
-        // 沒登入時只數公開的，跟分類的計數（Scope::detailCounts()）同一個做法：計數若把看不到的也算進去，
-        // 訪客拿它跟公開的清單一比，就知道少了幾個。
         $techniques = Technique::with('scope')
-            ->withCount([
-                'implementations' => fn ($query) => $query->visibleToViewer(),
-                'documentations as articles_count' => fn ($query) => $query->visibleToViewer()->articles(),
-            ])
+            ->withLinkCounts()
             ->orderBy('title')
             ->get();
 
@@ -71,31 +66,43 @@ class TechniqueController extends Controller
         }
 
         return response()->json([
-            'data' => new TechniqueResource($technique->load(['scope', 'documentations', 'implementations'])),
+            'data' => new TechniqueResource($this->loadEveryLink($technique)),
             'message' => 'Technique created.',
         ], 201);
     }
 
     #[Endpoint(
         title: '取得技術',
-        description: '回傳單一技術，含所屬分類、關聯的實作（未登入時不含設為不公開的），以及關聯的文件（未登入時不含草稿）。不分版本的技術不列同時關聯它某個版本的實作（那些實作列在版本底下）。',
+        description: '回傳單一技術，含所屬分類、關聯的實作（未登入時不含設為不公開的），以及關聯的文件（未登入時不含草稿）。不分版本的技術不列同時關聯它某個版本的實作（那些實作列在版本底下）。改存成作品的文章不列在 `implementations`，另外列在 `articles`；一篇都沒有時沒有這個欄位。',
     )]
     public function show(Technique $technique)
     {
         $technique->load([
             'scope',
             'documentations' => fn ($query) => $query->visibleToViewer(),
-            'implementations' => fn ($query) => $query->visibleToViewer(),
+            'implementations' => fn ($query) => $query->visibleToViewer()->exceptArticles(),
+            'articleImplementations' => fn ($query) => $query->visibleToViewer(),
         ]);
         ImpliedBaseTechniques::fromDatabase()->applyToTechnique($technique);
 
         return response()->json(new TechniqueResource($technique));
     }
 
+    /** 寫入端點的回應：資料庫裡的每一條連結都列，不看這次請求看不看得到；文章一樣跟專案分開。 */
+    private function loadEveryLink(Technique $technique): Technique
+    {
+        return $technique->load([
+            'scope',
+            'documentations',
+            'implementations' => fn ($query) => $query->exceptArticles(),
+            'articleImplementations',
+        ]);
+    }
+
     // 回應是手動組的，Scramble 推不出來，形狀寫在這裡；內容見 TechniqueLinks。
     #[Endpoint(
         title: '列出技術的所有連結',
-        description: '一次回傳連到這個技術的每一條連結：實作、文章、其他文件（官方文件等），以及跟其他技術之間的關係，依種類再依名稱排序，不分頁。含草稿與不公開的實作，所以需要登入。`kind` 是另一端的種類；`source` 是連結存在哪一種連結表，`id` 只在同一個 `source` 裡不重複。`manually_set_at` 有值代表關係是在後台手動指定的，GitHub 同步不會改它；為 null 代表由同步決定，或這種連結沒有手動指定。`skipped_in_reads` 為 true 代表同一個實作也連到這個技術的某個版本（列在 `covered_by_versions`），單一技術、實作與圖譜的讀取端點因此略過這一條。另一端已刪除的連結不列。',
+        description: '一次回傳連到這個技術的每一條連結：實作、文章、其他文件（官方文件等），以及跟其他技術之間的關係，依種類再依名稱排序，不分頁。含草稿與不公開的實作，所以需要登入。`kind` 是另一端的種類，文章不管存成文件或作品都是 `article`（這時另一端是 `subject` 還是 `object`，看 `subject_type`、`object_type`）；`source` 是連結存在哪一種連結表，`id` 只在同一個 `source` 裡不重複。`manually_set_at` 有值代表關係是在後台手動指定的，GitHub 同步不會改它；為 null 代表由同步決定，或這種連結沒有手動指定。`skipped_in_reads` 為 true 代表同一個實作也連到這個技術的某個版本（列在 `covered_by_versions`），單一技術、實作與圖譜的讀取端點因此略過這一條。另一端已刪除的連結不列。',
     )]
     #[Response(200, type: 'array{type: "links", data: list<array{'.self::LINK_SHAPE.', skipped_in_reads: bool, covered_by_versions: list<array{id: int, title: string}>}>}')]
     public function links(Technique $technique, TechniqueLinks $links): JsonResponse
@@ -124,7 +131,7 @@ class TechniqueController extends Controller
 
     #[Endpoint(
         title: '更新技術',
-        description: '更新技術欄位；有帶文件或實作時一併同步關聯，沒帶到的會移除：讀取端點會略過已連到某個版本的實作，不要把讀到的 `implementations` 原樣送回。需要登入並有更新權限。',
+        description: '更新技術欄位；有帶文件或實作時一併同步關聯，沒帶到的會移除：讀取端點會略過已連到某個版本的實作，改存成作品的文章也不在 `implementations` 裡，不要把讀到的 `implementations` 原樣送回。需要登入並有更新權限。',
     )]
     public function update(UpdateTechniqueRequest $request, Technique $technique)
     {
@@ -141,7 +148,7 @@ class TechniqueController extends Controller
         }
 
         return response()->json([
-            'data' => new TechniqueResource($technique->load(['scope', 'documentations', 'implementations'])),
+            'data' => new TechniqueResource($this->loadEveryLink($technique)),
             'message' => $isUpdated
                 ? 'Technique updated.'
                 : 'Technique update failed',

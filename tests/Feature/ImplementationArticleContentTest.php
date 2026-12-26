@@ -14,7 +14,10 @@ use PHPUnit\Framework\Attributes\TestDox;
 use Tests\TestCase;
 
 /**
- * 作品有文章內容（`article_contents`）時，既有的 API 不能把內容帶出來，回應要跟沒有內容時一模一樣。
+ * 作品有文章內容（`article_contents`）時，既有的 API 不能把內容帶出來。
+ *
+ * 有內容的作品就是文章，所以圖與技術的端點會把它跟專案分開（`TREATS_ARTICLES_APART`，分得對不對由
+ * `ArticleStoredAsWorkTest` 檢查）；其他讀取端點的回應要跟沒有內容時一模一樣。
  *
  * 讀取端點從路由表列出來，不是手寫清單：之後新增的 GET 端點會自動掃到。專門輸出文章內容的端點上線時，
  * 在 SKIPPED 寫明理由。
@@ -31,6 +34,15 @@ class ImplementationArticleContentTest extends TestCase
         'api/user' => '只回登入者自己的資料',
         'api/articles' => '專門輸出文章內容的端點，由 ArticleReadTest 測',
         'api/articles/{article}' => '同上',
+    ];
+
+    /** 看作品是不是文章的 GET 路由：加上內容後，回應本來就該變。 */
+    private const TREATS_ARTICLES_APART = [
+        'api/graph',
+        'api/techniques',
+        'api/techniques/{technique}',
+        'api/techniques/{technique}/links',
+        'api/techniques/{technique}/merge-preview',
     ];
 
     private Implementation $implementation;
@@ -59,7 +71,7 @@ class ImplementationArticleContentTest extends TestCase
             ->forceFill(['source_repo' => self::MARKER, 'source_key' => self::MARKER, 'source_path' => self::MARKER])->save();
     }
 
-    /** @return array<string, string> 網址 => 回應內容 */
+    /** @return array<string, array<string, string>> 路由 => 網址 => 回應內容 */
     private function readEverything(): array
     {
         $ids = [
@@ -87,7 +99,7 @@ class ImplementationArticleContentTest extends TestCase
                 $response = $this->getJson($url);
                 // 需要登入的路由，訪客得到 401；其餘都要真的讀到資料，不然比對只是空轉
                 $this->assertContains($response->getStatusCode(), $this->isAuthenticated() ? [200] : [200, 401], $url);
-                $responses[$url] = $response->getContent();
+                $responses[$uri][$url] = $response->getContent();
             }
         }
 
@@ -102,8 +114,8 @@ class ImplementationArticleContentTest extends TestCase
     }
 
     #[DataProvider('viewers')]
-    #[TestDox('作品加上文章內容前後，每個讀取端點的回應都一模一樣')]
-    public function test_read_endpoints_are_identical_with_and_without_content(bool $signedIn): void
+    #[TestDox('作品加上文章內容後，讀取端點都不帶出內容，不分文章與專案的端點一字不差')]
+    public function test_read_endpoints_never_return_the_content(bool $signedIn): void
     {
         Technique::factory()->create();
         if ($signedIn) {
@@ -111,15 +123,20 @@ class ImplementationArticleContentTest extends TestCase
         }
 
         $before = $this->readEverything();
-        $this->assertArrayHasKey('/api/implementations', $before);
-        $this->assertArrayHasKey("/api/implementations/{$this->implementation->id}", $before);
-        $this->assertStringContainsString((string) $this->implementation->title, (string) json_encode(json_decode($before['/api/implementations'], true), JSON_UNESCAPED_UNICODE));
+        $this->assertArrayHasKey('api/implementations', $before);
+        $this->assertArrayHasKey('api/implementations/{implementation}', $before);
+        $this->assertStringContainsString((string) $this->implementation->title, (string) json_encode(json_decode($before['api/implementations']['/api/implementations'], true), JSON_UNESCAPED_UNICODE));
 
         $this->addContent();
         $after = $this->readEverything();
 
+        $this->assertStringNotContainsString(self::MARKER, implode('', array_merge(...array_values($after))));
+        foreach (self::TREATS_ARTICLES_APART as $uri) {
+            // 訪客讀不到的兩條（links、merge-preview）前後都是 401，沒有變是對的
+            $signedIn || ! str_contains($uri, '}/') ? $this->assertNotSame($before[$uri], $after[$uri], $uri) : null;
+            unset($before[$uri], $after[$uri]);
+        }
         $this->assertSame($before, $after);
-        $this->assertStringNotContainsString(self::MARKER, implode('', $after));
     }
 
     #[TestDox('修改作品時送 body 或 article_content 都不會寫進文章內容，回應也不帶內容')]
