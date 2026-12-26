@@ -53,7 +53,7 @@
 
 ## 寫 seeder
 
-- 要能重跑：跑兩次不能多出資料、不能蓋掉後台改過的內容、不能把後台刪掉的建回來。可以在後台編輯的資料，用 `withTrashed()->firstOrCreate(['name' => …], …)`（`ScopeSeeder`、`RelationSeeder`）；內容完全由 fixture 決定的，用 `updateOrCreate`（`ArticleSeeder`，所以不能在部署時跑）。由 `SeederIdempotencyTest`、`ReferenceDataSeederTest` 守住。
+- 要能重跑：跑兩次不能多出資料、不能蓋掉後台改過的內容、不能把後台刪掉的建回來。可以在後台編輯的資料，用 `withTrashed()->firstOrCreate(['name' => …], …)`（`ScopeSeeder`、`RelationSeeder`）；內容完全由 fixture 決定的，有就覆寫、沒有才建（`ArticleSeeder`，所以不能在部署時跑）。由 `SeederIdempotencyTest`、`ReferenceDataSeederTest` 守住。
 - 資料之間的連結（例如述詞的反向關係）也算後台可以改的內容：只在這次新建的那一筆上設，兩筆都早就存在就不動（`RelationSeeder::pairReverse()`）。
 - 以 name 為鍵的限制：後台把預設資料改名之後，seeder 找不到原本的名字，下次部署會用原名再建一筆。預設資料要改名，改 seeder 裡的名字，既有的那一筆另寫 migration 改。
 - 不要寫死資料的 id。SQLite 測試每次 rollback 會重設流水號，PostgreSQL 的 sequence 不會，寫死的 id 只在 SQLite 上剛好會過。用名稱查 id：`Scope::where('name', 'project')->value('id')`。

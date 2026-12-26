@@ -69,21 +69,29 @@ final class NomenRecorder
 
     /**
      * 記下一篇文章 front matter 的 `about_techniques`、`about_projects`。兩個欄位是不同的來源，
-     * 同一個名稱同時寫在兩邊時是兩列。
+     * 同一個名稱同時寫在兩邊時是兩列。出處與述詞跟著文章的存法走。
      *
      * @param  array{techniques: list<string>, projects: list<string>}  $about
      */
-    public function recordArticle(Documentation $documentation, array $about): void
+    public function recordArticle(Documentation|Implementation $article, array $about): void
     {
-        $this->shadow('匯入文章', function () use ($documentation, $about) {
+        $this->shadow('匯入文章', function () use ($article, $about) {
             $seenAt = now();
             $entries = fn (array $names) => array_map(fn ($name) => [$name, null], $names);
+            $context = self::articleContext($article);
+            $predicateId = fn (string $name) => $this->relationId(ArticlePredicates::nameFor($name, $article));
 
-            $this->write(Nomen::SOURCE_ABOUT_TECHNIQUES, 'site', Nomen::CONTEXT_DOCUMENTATION, $documentation->id, $this->relationId('about'), $entries($about['techniques'] ?? []), $seenAt);
-            $this->write(Nomen::SOURCE_ABOUT_PROJECTS, 'site', Nomen::CONTEXT_DOCUMENTATION, $documentation->id, $this->relationId('aboutProject'), $entries($about['projects'] ?? []), $seenAt);
+            $this->write(Nomen::SOURCE_ABOUT_TECHNIQUES, 'site', $context, $article->id, $predicateId('about'), $entries($about['techniques'] ?? []), $seenAt);
+            $this->write(Nomen::SOURCE_ABOUT_PROJECTS, 'site', $context, $article->id, $predicateId('aboutProject'), $entries($about['projects'] ?? []), $seenAt);
             // 已知限制：每篇文章都重算整張 nomens，見 docs/tech-debt.md「文章匯入每篇都重算整張 nomens」
             $this->resolver->resolveAll();
         });
+    }
+
+    /** 文章的名稱記在哪一種出處底下（`nomens.context_type`）。 */
+    public static function articleContext(Documentation|Implementation $article): string
+    {
+        return $article instanceof Implementation ? Nomen::CONTEXT_IMPLEMENTATION : Nomen::CONTEXT_DOCUMENTATION;
     }
 
     /** 同步完所有 repo 之後，重算整張表對上的節點。 */

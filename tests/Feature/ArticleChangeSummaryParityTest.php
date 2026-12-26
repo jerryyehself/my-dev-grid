@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Models\ArticleUnit;
 use App\Models\Documentation;
+use App\Models\Implementation;
+use App\Models\Scope;
 use App\Services\ArticleChangeSummary;
 use App\Services\ArticleUnitSync;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -116,21 +118,28 @@ class ArticleChangeSummaryParityTest extends TestCase
     #[TestDox('摘要的預測跟實際同步的結果比對')]
     public function test_summary_against_real_sync(string $old, string $new, array $summary, ?array $import): void
     {
-        $documentation = Documentation::factory()->create(['body' => $old]);
-        app(ArticleUnitSync::class)->sync($documentation);
+        Scope::factory()->create(['name' => 'post']);
+        Scope::factory()->create(['name' => 'work']);
 
-        $changes = app(ArticleChangeSummary::class);
-        $digest = $changes->digest(['body' => $new, 'creation_date' => null, 'about' => ['techniques' => [], 'projects' => []]]);
-        $predicted = $changes->summaries([['row' => $documentation->fresh(), 'title' => $documentation->title, 'digest' => $digest]])[$documentation->id]['paragraphs'];
+        // 兩篇編號相同、存法不同的文章一起比：結果要各自對到自己的段落單位
+        $document = Documentation::factory()->create(['body' => $old]);
+        $work = Implementation::factory()->create(['id' => $document->id]);
+        $work->articleContent()->create(['body' => $old]);
+        $digest = app(ArticleChangeSummary::class)->digest(['body' => $new, 'creation_date' => null, 'about' => ['techniques' => [], 'projects' => []]]);
 
-        $before = ArticleUnit::where('article_id', $documentation->id)->get()->keyBy('id');
-        $documentation->body = $new;
-        $documentation->save();
-        app(ArticleUnitSync::class)->sync($documentation);
-        $after = ArticleUnit::where('article_id', $documentation->id)->get()->keyBy('id');
+        foreach (['article_id' => $document, 'implementation_id' => $work] as $column => $article) {
+            app(ArticleUnitSync::class)->sync($article);
+            $predicted = app(ArticleChangeSummary::class)
+                ->summaries([['row' => $article->fresh(), 'title' => $article->title, 'digest' => $digest]])[ArticleChangeSummary::key($article)]['paragraphs'];
 
-        $this->assertSame($summary, $predicted, '摘要');
-        $this->assertSame($import ?? $summary, $this->actualChanges($before, $after), '匯入實際');
+            $before = ArticleUnit::where($column, $article->id)->get()->keyBy('id');
+            $article->articleFields()->update(['body' => $new]);
+            app(ArticleUnitSync::class)->sync($article->fresh());
+            $after = ArticleUnit::where($column, $article->id)->get()->keyBy('id');
+
+            $this->assertSame($summary, $predicted, "{$column} 摘要");
+            $this->assertSame($import ?? $summary, $this->actualChanges($before, $after), "{$column} 匯入實際");
+        }
     }
 
     /**

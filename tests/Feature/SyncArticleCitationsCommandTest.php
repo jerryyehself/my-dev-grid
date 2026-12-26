@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Documentation;
 use App\Models\EntityRelation;
+use App\Models\Implementation;
 use App\Models\Relation;
 use App\Models\Scope;
 use App\Services\ArticleSourceParser;
@@ -15,6 +16,7 @@ use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\TestDox;
 use RuntimeException;
 use Tests\Concerns\CapturesSecurityEvents;
+use Tests\Concerns\MovesArticlesToWorks;
 use Tests\TestCase;
 
 /**
@@ -26,6 +28,7 @@ use Tests\TestCase;
 class SyncArticleCitationsCommandTest extends TestCase
 {
     use CapturesSecurityEvents;
+    use MovesArticlesToWorks;
     use RefreshDatabase;
 
     private int $post;
@@ -108,6 +111,77 @@ class SyncArticleCitationsCommandTest extends TestCase
         $this->artisan('articles:sync-citations')->expectsOutputToContain('共 1 篇文章')->assertSuccessful();
 
         $this->assertSame(['example.com/a'], Documentation::whereNotNull('citation_key')->pluck('citation_key')->all());
+    }
+
+    #[TestDox('兩種存法的文章都會同步，引用邊合計；重跑不變')]
+    public function test_works_and_documents_are_both_synced(): void
+    {
+        $document = $this->article(['- A：https://example.com/a'], Documentation::STATUS_DRAFT);
+        $works = [];
+        foreach (['已發布' => true, '草稿' => false, '已刪除' => true] as $title => $visible) {
+            $works[$title] = Implementation::create(['type' => Scope::where('name', 'work')->value('id'), 'title' => $title, 'is_visible' => $visible]);
+            $works[$title]->articleContent()->create(['body' => self::body(['- A：https://example.com/a', "- {$title}：https://example.com/{$works[$title]->id}"])]);
+        }
+        $works['已刪除']->delete();
+
+        $this->artisan('articles:sync-citations')
+            ->expectsTable(['項目', '同步前', '同步後', '新增', '移除'], [
+                ['引文建立的文件（不含已刪除）', 0, 3, 3, 0],
+                ['其中已發布', 0, 2, 2, 0],
+                ['引用邊', 0, 5, 5, 0],
+            ])
+            ->expectsOutputToContain('共 3 篇文章')
+            ->assertSuccessful();
+
+        $this->assertSame(1, EntityRelation::where('subject_id', $document->id)->count());
+        $this->assertSame([2, 2, 0], array_map(fn (Implementation $work) => $work->documentations()->count(), array_values($works)));
+
+        $before = [$this->dump(), DB::table('documentation_implementation')->get()->all()];
+        $this->travel(5)->minutes();
+        $this->artisan('articles:sync-citations')->assertSuccessful();
+        $this->assertEquals($before, [$this->dump(), DB::table('documentation_implementation')->get()->all()]);
+    }
+
+    #[TestDox('引用邊只算沒刪除的文章：搬成作品後，舊的那一列留著的邊不會重複算')]
+    public function test_edges_of_moved_documents_are_not_counted_twice(): void
+    {
+        $article = $this->article(['- A：https://example.com/a', '- B：https://example.com/b'], Documentation::STATUS_PUBLISHED);
+        $this->artisan('articles:sync-citations')->assertSuccessful();
+        $work = $this->moveArticleToWork($article);
+        // 已刪除的作品、只是用同一個述詞連過來的專案，也都不算
+        $cited = Documentation::where('citation_key', 'example.com/a')->sole();
+        $deleted = Implementation::factory()->create();
+        $deleted->articleContent()->create(['body' => '']);
+        foreach ([$deleted, Implementation::factory()->create()] as $implementation) {
+            $implementation->documentations()->attach($cited, ['relation_id' => Relation::where('name', 'documentReferencedBy')->value('id')]);
+        }
+        $deleted->delete();
+        $this->assertSame([2, 4], [EntityRelation::count(), DB::table('documentation_implementation')->count()]);
+
+        $this->artisan('articles:sync-citations')
+            ->expectsTable(['項目', '同步前', '同步後', '新增', '移除'], [
+                ['引文建立的文件（不含已刪除）', 2, 2, 0, 0],
+                ['其中已發布', 2, 2, 0, 0],
+                ['引用邊', 2, 2, 0, 0],
+            ])
+            ->assertSuccessful();
+        $this->assertSame(2, $work->documentations()->count());
+    }
+
+    #[TestDox('抓標題的期間才被刪除的文章跳過，其他的照常同步')]
+    public function test_an_article_deleted_while_running_is_skipped(): void
+    {
+        $gone = $this->article(['- A：https://example.com/a'], Documentation::STATUS_PUBLISHED);
+        $this->article(['- B：https://example.com/b'], Documentation::STATUS_PUBLISHED);
+        $this->fakeCitationTitlePages(['example.com/*' => function () use ($gone) {
+            DB::table('documentations')->where('id', $gone->id)->update(['deleted_at' => now()]);
+
+            return Http::response('', 404);
+        }]);
+
+        $this->artisan('articles:sync-citations')->expectsOutputToContain('共 1 篇文章')->assertSuccessful();
+
+        $this->assertSame(['example.com/b'], Documentation::whereNotNull('citation_key')->pluck('citation_key')->all());
     }
 
     #[TestDox('網址對到已刪除的文件：印出警告碼與文章 id，結束碼照樣成功')]

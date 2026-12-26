@@ -3,23 +3,26 @@
 namespace App\Console\Commands;
 
 use App\Models\Documentation;
+use App\Models\DocumentationImplementationLink;
 use App\Models\EntityRelation;
+use App\Models\Implementation;
 use App\Models\Relation;
-use App\Models\Scope;
 use App\Services\ArticleCitationLinker;
+use App\Services\DocumentationWriter;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\LazyCollection;
 
 /**
- * 對站上所有文章（分類是 `post`、沒刪除的）跑一次 `ArticleCitationLinker::sync()`：把來源節的網址建成文件、
+ * 對站上所有文章（存成作品的，加上還存成文件的；沒刪除的）跑一次 `ArticleCitationLinker::sync()`：把來源節的網址建成文件、
  * 補上與刪掉引用邊、重算被引用文件的發布狀態，規則見 `ArticleCitationLinker`。
  *
  * 給引文功能上線之前就在站上的文章用：原稿沒改的文章匯入時是「沒有變更」，不會經過匯入流程，不回填就沒有引用邊。
  * 不寫成 migration：這是從內文推出來的資料，不是預設資料，也不是修正既有資料。
  *
  * - 可以重跑：已經同步過的文章 0 變更。每篇文章各自一個 transaction，中途失敗時已完成的留著，重跑會接著補。
- * - 已刪除的文章不跑：它引用的文件不會因為它公開，不用為它建文件。之後還原，再跑一次這支指令（或在後台改一次內文）才會有邊。
+ * - 已刪除的文章不跑，抓標題的期間才被刪除的也跳過：它引用的文件不會因為它公開，不用為它建文件。之後還原，再跑一次這支指令（或在後台改一次內文）才會有邊。
  * - `--dry-run`：照樣跑完全部，算出筆數之後整批回滾，什麼都不留；這段期間記的 log 都帶 `dry_run`。
  *   PostgreSQL 的流水號（sequence）回滾不會退回，dry-run 會用掉一些 id，不影響資料。
  * - `--refresh-titles`：同步完再重抓被引用文件的官方標題（規則見 `ArticleCitationLinker::refreshTitles()`），
@@ -39,14 +42,13 @@ class SyncArticleCitations extends Command
     /** 引用述詞找不到或不能用：每篇都沒有建邊，回填等於沒做。 */
     private const PREDICATE_WARNINGS = ['citation_predicate_missing', 'citation_predicate_deprecated'];
 
-    public function handle(ArticleCitationLinker $linker): int
+    public function handle(ArticleCitationLinker $linker, DocumentationWriter $writer): int
     {
         $dryRun = (bool) $this->option('dry-run');
         $refreshTitles = (bool) $this->option('refresh-titles');
 
         // 跟 Documentation::isArticle() 同一個條件：最小 id 的 post 分類
-        $post = Scope::where('name', 'post')->orderBy('id')->value('id');
-        if ($post === null) {
+        if (Documentation::articleTypeId() === null) {
             $this->error('找不到 post 分類，沒有文章可以同步。');
 
             return self::FAILURE;
@@ -61,16 +63,20 @@ class SyncArticleCitations extends Command
             $before = $this->snapshot();
             $articles = 0;
             $warnings = [];
-            foreach (Documentation::where('type', $post)->orderBy('id')->lazyById(100) as $article) {
-                $articles++;
+            foreach ($this->articles() as $article) {
                 // 先抓好要新建的文件的標題，不拿著 transaction 等網路（--dry-run 整批本來就在一個 transaction 裡）
-                $titles = $linker->prefetchTitles([(string) $article->body]);
-                foreach (DB::transaction(fn () => $linker->sync($article, 1, $titles)) as $warning) {
+                $titles = $linker->prefetchTitles([(string) $article->articleFields()->body]);
+                $result = DB::transaction(fn () => $writer->lockCurrent($article) ? $linker->sync($article, 1, $titles) : null);
+                if ($result === null) {
+                    continue;
+                }
+                $articles++;
+                foreach ($result as $warning) {
                     $warnings[$warning['code']][] = $article->id;
                 }
             }
             $retitled = $refreshTitles
-                ? $linker->refreshTitles(Documentation::where('type', $post)->orderBy('id')->lazyById(100))
+                ? $linker->refreshTitles($this->articles())
                 : [];
             $after = $this->snapshot();
         } finally {
@@ -109,9 +115,17 @@ class SyncArticleCitations extends Command
         return array_intersect(array_keys($warnings), self::PREDICATE_WARNINGS) === [] ? self::SUCCESS : self::FAILURE;
     }
 
+    /** @return LazyCollection<int, Documentation|Implementation> */
+    private function articles(): LazyCollection
+    {
+        return Implementation::articles()->with('articleContent')->lazyById(100)
+            ->concat(Documentation::articles()->lazyById(100));
+    }
+
     /**
      * 引文建的文件（`citation_key` 有值、沒刪除）、其中已發布的，以及引用邊，都用識別字串表示，前後相減就是這次的變動。
-     * 引用邊含沿改用解析到引用述詞的舊述詞；述詞找不到時沒有邊可數。
+     * 引用邊兩種存法的都算，含沿改用解析到引用述詞的舊述詞；述詞找不到時沒有邊可數。只算這支指令會跑的文章的：
+     * 文章搬成作品之後，舊的那一列只是軟刪除，邊還留著，一起算同一條引用會變成兩條。
      *
      * @return array{documents: list<string>, published: list<string>, edges: list<string>}
      */
@@ -119,12 +133,17 @@ class SyncArticleCitations extends Command
     {
         $documents = Documentation::whereNotNull('citation_key')->get(['id', 'status']);
 
-        $relation = Relation::resolveByName(ArticleCitationLinker::PREDICATE);
-        $edges = $relation === null ? [] : EntityRelation::where('entity_type', 'documentation')
-            ->whereIn('relation_id', Relation::idsResolvingTo($relation->id))
-            ->get(['subject_id', 'object_id', 'relation_id'])
-            ->map(fn (EntityRelation $edge) => "{$edge->subject_id}:{$edge->object_id}:{$edge->relation_id}")
-            ->all();
+        $edges = [];
+        foreach ([
+            [ArticleCitationLinker::PREDICATE, EntityRelation::where('entity_type', 'documentation')->whereIn('subject_id', Documentation::articles()->select('id'))],
+            [ArticleCitationLinker::WORK_PREDICATE, DocumentationImplementationLink::whereIn('implementation_id', Implementation::articles()->select('id'))],
+        ] as [$predicate, $query]) {
+            $relation = Relation::resolveByName($predicate);
+            $rows = $relation === null ? [] : $query->whereIn('relation_id', Relation::idsResolvingTo($relation->id))->pluck('id');
+            foreach ($rows as $id) {
+                $edges[] = "{$predicate}:{$id}";
+            }
+        }
 
         return [
             'documents' => $documents->map(fn (Documentation $d) => (string) $d->id)->all(),

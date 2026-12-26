@@ -4,10 +4,12 @@ namespace Tests\Feature;
 
 use App\Models\ArticleUnit;
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Scope;
 use App\Services\ArticleUnitSplitter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use PHPUnit\Framework\Attributes\TestDox;
+use Tests\Concerns\CreatesArticleDocuments;
 use Tests\Concerns\FakesArticleSourceRepo;
 use Tests\TestCase;
 
@@ -17,6 +19,7 @@ use Tests\TestCase;
  */
 class DocumentationUnitSyncTest extends TestCase
 {
+    use CreatesArticleDocuments;
     use FakesArticleSourceRepo;
     use RefreshDatabase;
 
@@ -27,16 +30,16 @@ class DocumentationUnitSyncTest extends TestCase
         parent::setUp();
 
         $this->post = Scope::factory()->create(['name' => 'post']);
+        Scope::factory()->create(['name' => 'work']);
         $this->actingAsOwner();
     }
 
-    #[TestDox('新增文章：內文切成段落單位，跟匯入同一篇的結果一致')]
-    public function test_create_article_stores_units_like_an_import(): void
+    #[TestDox('存文章：內文切成段落單位，跟匯入同一篇的結果一致')]
+    public function test_article_units_match_an_import(): void
     {
         $body = self::withIds(self::fixture('homepage-graph-visualization-design.md'));
 
-        $id = $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => '首頁', 'body' => $body])
-            ->assertCreated()->json('data.id');
+        $id = $this->createArticleDocument(['type' => $this->post->id, 'title' => '首頁', 'body' => $body]);
 
         $expected = (new ArticleUnitSplitter)->split($body)['units'];
         $rows = ArticleUnit::with('parent')->where('article_id', $id)->orderBy('id')->get();
@@ -53,16 +56,15 @@ class DocumentationUnitSyncTest extends TestCase
         $imported = $this->postJson('/api/article-sources/import', [
             'commit_sha' => $commit,
             'items' => [['key' => 'graph', 'expected_blob_sha' => self::blobSha($content), 'action' => 'create']],
-        ])->assertOk()->json('data.0.documentation_id');
-        $this->assertNotSame($id, $imported);
-        $this->assertSame(self::snapshot($id), self::snapshot($imported));
+        ])->assertOk()->json('data.0.article_id');
+        $this->assertSame(self::snapshot($id), self::snapshot($imported, 'implementation_id'));
     }
 
     #[TestDox('修改內文：單位跟著更新，ID 不變，刪掉的一節標成移除')]
     public function test_update_body_syncs_units(): void
     {
         $body = self::withIds(self::fixture('cloudflare-workers-spa-deployment-guide.md'));
-        $id = $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => 'CF', 'body' => $body])->assertCreated()->json('data.id');
+        $id = $this->createArticleDocument(['type' => $this->post->id, 'title' => 'CF', 'body' => $body]);
         $before = ArticleUnit::where('article_id', $id)->get()->keyBy('unit_id');
 
         $edited = preg_replace('/^## 二、Cloudflare Pages 現在其實是 Workers \+ Static Assets( \{#s2\})$/mu', '## 二、Pages 其實就是 Workers$1', $body, 1, $renamed);
@@ -84,7 +86,7 @@ class DocumentationUnitSyncTest extends TestCase
     public function test_update_without_body_change_leaves_units_alone(): void
     {
         $body = "## A {#a}\n甲\n";
-        $id = $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => '舊標題', 'body' => $body])->assertCreated()->json('data.id');
+        $id = $this->createArticleDocument(['type' => $this->post->id, 'title' => '舊標題', 'body' => $body]);
         // 在單位上做記號：真的重切的話，內容會被寫回成原稿的內容
         ArticleUnit::where('article_id', $id)->update(['content' => '記號']);
 
@@ -98,19 +100,19 @@ class DocumentationUnitSyncTest extends TestCase
     #[TestDox('原稿的 {#id} 重複：新增回 422，文章與單位都沒寫入')]
     public function test_create_with_duplicate_unit_ids_returns_422(): void
     {
-        $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => '文章', 'body' => "## A {#x}\n甲\n\n## B {#x}\n乙\n"])
+        $this->postJson('/api/articles', ['type' => $this->post->id, 'title' => '文章', 'body' => "## A {#x}\n甲\n\n## B {#x}\n乙\n"])
             ->assertUnprocessable()
             ->assertJsonValidationErrors('body')
             ->assertJsonPath('errors.body.0', fn (string $message) => str_starts_with($message, '標題行尾的 {#id} 有重複') && str_contains($message, '重複的 ID：x'));
 
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, Implementation::count());
         $this->assertSame(0, ArticleUnit::count());
     }
 
     #[TestDox('原稿的 {#id} 重複（含跟導言的 lead 重複）：修改回 422，內文與原本的單位都不動')]
     public function test_update_with_duplicate_unit_ids_returns_422_and_rolls_back(): void
     {
-        $id = $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => '文章', 'body' => "## A {#a}\n甲\n"])->assertCreated()->json('data.id');
+        $id = $this->createArticleDocument(['type' => $this->post->id, 'title' => '文章', 'body' => "## A {#a}\n甲\n"]);
         $unitsBefore = self::snapshot($id);
 
         foreach (["## A {#a}\n甲\n\n## B {#a}\n乙\n", "## A {#lead}\n甲\n"] as $bad) {
@@ -128,11 +130,11 @@ class DocumentationUnitSyncTest extends TestCase
     #[TestDox('{#id} 超過 255 字元：回 422')]
     public function test_create_with_too_long_unit_id_returns_422(): void
     {
-        $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => '文章', 'body' => '## A {#'.str_repeat('a', 256)."}\n甲\n"])
+        $this->postJson('/api/articles', ['type' => $this->post->id, 'title' => '文章', 'body' => '## A {#'.str_repeat('a', 256)."}\n甲\n"])
             ->assertUnprocessable()
             ->assertJsonValidationErrors('body');
 
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, Implementation::count());
     }
 
     #[TestDox('不是文章（分類不是 post）：新增、修改都不產生單位，原稿的 {#id} 重複也不擋')]
@@ -147,18 +149,13 @@ class DocumentationUnitSyncTest extends TestCase
         $this->assertSame(0, ArticleUnit::count());
     }
 
-    #[TestDox('分類改成文章：內文沒變也切一次；內文清空：標題單位標成移除，導言 lead 固定留著（跟匯入一樣）')]
-    public function test_type_change_and_body_removal(): void
+    #[TestDox('內文清空：標題單位標成移除，導言 lead 固定留著（跟匯入一樣）')]
+    public function test_body_removal(): void
     {
-        $other = Scope::factory()->create(['name' => 'document']);
-        $body = "導言\n\n## A {#a}\n甲\n";
-        $id = $this->postJson('/api/documentations', ['type' => $other->id, 'title' => '文件', 'body' => $body])->assertCreated()->json('data.id');
-        $this->assertSame(0, ArticleUnit::count());
-
-        $this->putJson("/api/documentations/{$id}", ['type' => $this->post->id, 'title' => '文件', 'body' => $body])->assertOk();
+        $id = $this->createArticleDocument(['type' => $this->post->id, 'title' => '文章', 'body' => "導言\n\n## A {#a}\n甲\n"]);
         $this->assertSame(['lead', 'a'], ArticleUnit::where('article_id', $id)->orderBy('id')->pluck('unit_id')->all());
 
-        $this->putJson("/api/documentations/{$id}", ['type' => $this->post->id, 'title' => '文件', 'body' => null])->assertOk();
+        $this->putJson("/api/documentations/{$id}", ['type' => $this->post->id, 'title' => '文章', 'body' => null])->assertOk();
         $this->assertSame(['lead'], ArticleUnit::where('article_id', $id)->whereNull('removed_at')->pluck('unit_id')->all());
         $this->assertSame(['a'], ArticleUnit::where('article_id', $id)->whereNotNull('removed_at')->pluck('unit_id')->all());
     }
@@ -166,9 +163,9 @@ class DocumentationUnitSyncTest extends TestCase
     #[TestDox('文章沒有內文也能新增（body 選填）：只有固定的導言單位 lead')]
     public function test_create_article_without_body(): void
     {
-        $id = $this->postJson('/api/documentations', ['type' => $this->post->id, 'title' => '空'])->assertCreated()->json('data.id');
+        $id = $this->postJson('/api/articles', ['type' => $this->post->id, 'title' => '空'])->assertCreated()->json('data.id');
 
-        $this->assertSame(['lead'], ArticleUnit::where('article_id', $id)->pluck('unit_id')->all());
+        $this->assertSame(['lead'], ArticleUnit::where('implementation_id', $id)->pluck('unit_id')->all());
     }
 
     /**
@@ -176,9 +173,9 @@ class DocumentationUnitSyncTest extends TestCase
      *
      * @return list<array<string, mixed>>
      */
-    private static function snapshot(int $articleId): array
+    private static function snapshot(int $articleId, string $column = 'article_id'): array
     {
-        return ArticleUnit::with('parent')->where('article_id', $articleId)->orderBy('id')->get()
+        return ArticleUnit::with('parent')->where($column, $articleId)->orderBy('id')->get()
             ->map(fn (ArticleUnit $row) => [
                 'unit_id' => $row->unit_id,
                 'parent' => $row->parent?->unit_id,

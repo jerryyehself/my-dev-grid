@@ -3,21 +3,24 @@
 namespace Database\Seeders;
 
 use App\Models\Documentation;
-use App\Models\Scope;
+use App\Models\Implementation;
+use App\Services\DocumentationWriter;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 /**
- * 把隨專案附帶的 4 份 Markdown 文章（fixtures/articles/）填成已發布的文章（Documentation，scope = post）。
+ * 把隨專案附帶的 4 份 Markdown 文章（fixtures/articles/）填成已發布的文章，存成作品（`implementations` 加 `article_contents`）。
+ * 同名的文章還存成文件時，更新那一筆，不另外建。
  *
  * 不在 DatabaseSeeder 的預設串裡：這是「內容」不是「基礎資料」，`migrate:fresh --seed`
  * 不該順便把站長的文章灌進每一個環境（本機、CI、測試）。需要時手動跑：
  *
  *     php artisan db:seed --class=ArticleSeeder
  *
- * 前提：scopes 已經有 `post`（ScopeSeeder 建的），沒有就直接丟錯，不替它補建。
+ * 前提：scopes 已經有 `post` 與 `work`（ScopeSeeder 建的），沒有就直接丟錯，不替它補建。
  *
- * 冪等：用 title 當 key 做 updateOrCreate，重跑只會更新同一筆，不會重複新增
+ * 冪等：用 title 當 key，有就更新、沒有才建，重跑只會更新同一筆，不會重複新增
  * （ScopeSeeder／RelationSeeder 原本用 create()，正式環境跑兩次就整份重複過；2026-10-02 起改成
  * 以 name 為鍵「沒有才建」，跟這支不同的是不會蓋掉既有內容，因為分類／述詞可以在後台編輯）。
  * 代價是重跑會把 body／status 等欄位蓋回 fixture 的內容——要改文章請改 fixture 再重跑，
@@ -58,34 +61,36 @@ class ArticleSeeder extends Seeder
         ],
     ];
 
-    public function run(): void
+    public function run(DocumentationWriter $writer): void
     {
         // 用名稱找 scope，不寫死 id——id 在不同環境（SQLite／Postgres sequence、重建過幾次）都不一樣。
-        // orderBy id：萬一某個環境的 scopes 被重複跑過 seeder 而有兩個 post，固定挑最早那個，
-        // 重跑才不會在兩個 post 之間來回換。
-        $post = Scope::where('name', 'post')->orderBy('id')->first();
-
-        if ($post === null) {
-            throw new RuntimeException('找不到 name = post 的 scope。請先跑 `php artisan db:seed --class=ScopeSeeder`（或 migrate:fresh --seed）再跑 ArticleSeeder。');
+        foreach (['post' => Documentation::articleTypeId(), 'work' => Implementation::articleTypeId()] as $name => $id) {
+            if ($id === null) {
+                throw new RuntimeException("找不到 name = {$name} 的 scope。請先跑 `php artisan db:seed --class=ScopeSeeder`（或 migrate:fresh --seed）再跑 ArticleSeeder。");
+            }
         }
 
         foreach (self::ARTICLES as $article) {
+            // 先找作品：搬移過的文章在 documentations 還留著一筆已軟刪除的，不能當成被站長刪掉。
             // 連軟刪除的一起找：站長刪掉的文章，重跑 seeder 不該又默默長回來。
-            $existing = Documentation::withTrashed()->where('title', $article['title'])->first();
+            $existing = Implementation::withTrashed()->articles()->where('title', $article['title'])->first()
+                ?? Documentation::withTrashed()->where('title', $article['title'])->first();
 
             if ($existing?->trashed()) {
                 continue;
             }
 
-            Documentation::updateOrCreate(
-                ['title' => $article['title']],
-                [
-                    'type' => $post->id,
-                    'body' => $this->readBody($article['file']),
-                    'status' => Documentation::STATUS_PUBLISHED,
-                    'creation_date' => $article['creation_date'],
-                ],
-            );
+            $content = ['body' => $this->readBody($article['file']), 'creation_date' => $article['creation_date']];
+            DB::transaction(function () use ($writer, $existing, $article, $content) {
+                if ($existing === null) {
+                    $writer->insertArticle(['title' => $article['title'], 'is_visible' => true], $content);
+                } elseif ($existing instanceof Implementation) {
+                    $existing->update(['is_visible' => true]);
+                    $existing->articleFields()->update($content);
+                } else {
+                    $existing->update($content + ['type' => Documentation::articleTypeId(), 'status' => Documentation::STATUS_PUBLISHED]);
+                }
+            });
         }
     }
 

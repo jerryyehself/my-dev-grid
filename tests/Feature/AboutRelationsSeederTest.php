@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Relation;
 use App\Models\Scope;
@@ -70,11 +71,12 @@ class AboutRelationsSeederTest extends TestCase
         $project = Implementation::factory()->create(['type' => Scope::where('name', 'project')->value('id')]);
         $id = fn (string $name) => Relation::where('name', $name)->value('id');
 
-        $this->postJson('/api/documentations', [
+        $article = Documentation::factory()->create(['type' => $post]);
+        $this->putJson("/api/documentations/{$article->id}", [
             'type' => $post, 'title' => 'ok',
             'techniques' => [['id' => $technique->id, 'relation_id' => $id('about')]],
             'implementations' => [['id' => $project->id, 'relation_id' => $id('aboutProject')]],
-        ])->assertCreated();
+        ])->assertOk();
 
         foreach ([
             ['techniques.0.relation_id', ['techniques' => [['id' => $technique->id, 'relation_id' => $id('aboutProject')]]]],
@@ -82,7 +84,7 @@ class AboutRelationsSeederTest extends TestCase
             ['implementations.0.relation_id', ['implementations' => [['id' => $project->id, 'relation_id' => $id('about')]]]],
             ['implementations.0.relation_id', ['implementations' => [['id' => $project->id, 'relation_id' => $id('projectSubjectOf')]]]],
         ] as [$field, $payload]) {
-            $this->postJson('/api/documentations', ['type' => $post, 'title' => 'wrong'] + $payload)
+            $this->putJson("/api/documentations/{$article->id}", ['type' => $post, 'title' => 'wrong'] + $payload)
                 ->assertUnprocessable()
                 ->assertJsonValidationErrors([$field]);
         }

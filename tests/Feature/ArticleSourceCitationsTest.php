@@ -4,7 +4,8 @@ namespace Tests\Feature;
 
 use App\Http\Controllers\GraphController;
 use App\Models\Documentation;
-use App\Models\EntityRelation;
+use App\Models\DocumentationImplementationLink;
+use App\Models\Implementation;
 use App\Models\Relation;
 use App\Models\Scope;
 use App\Services\ArticleCitationLinker;
@@ -27,7 +28,10 @@ use Tests\Concerns\FakesArticleSourceRepo;
 use Tests\TestCase;
 
 /**
- * 匯入文章時，來源節列的外部來源建成文件，文章用 `references` 連過去（`ArticleCitationLinker`）。
+ * 匯入文章時，來源節列的外部來源建成文件，跟文章連起來（`ArticleCitationLinker`）。
+ *
+ * 匯入的新文章存成作品，引用存在 `documentation_implementation`，述詞是主詞為文件的 `documentReferencedBy`。
+ * 還存成文件的文章走 `entity_relations` 的 `references`，在 `DocumentationCitationSyncTest` 測。
  *
  * 規則：重複匯入不多出文件與邊、兩篇文章引用同一頁共用一筆、對到手建的文件就共用而且不改它、
  * 原稿拿掉一項來源只刪那條邊、只被草稿引用的文件訪客看不到、撞唯一索引時重查（sqlite 與 pgsql 都要過）。
@@ -53,7 +57,7 @@ class ArticleSourceCitationsTest extends TestCase
         $this->fakeGitHub();
     }
 
-    #[TestDox('新增文章：來源節的每個網址建成一筆文件，文章用 references 連過去')]
+    #[TestDox('新增文章：來源節的每個網址建成一筆文件，並連到文章')]
     public function test_create_builds_documents_and_edges(): void
     {
         $content = self::article('post-a', '文章', self::sources([
@@ -69,8 +73,8 @@ class ArticleSourceCitationsTest extends TestCase
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
         $this->assertSame([], $response->json('data.0.warnings'));
-        $articleId = $response->json('data.0.documentation_id');
-        $this->assertSame($before + 5, Documentation::count());
+        $articleId = $response->json('data.0.article_id');
+        $this->assertSame($before + 4, Documentation::count());
 
         $cited = $this->citedDocuments($articleId);
         $this->assertSame([
@@ -79,8 +83,8 @@ class ArticleSourceCitationsTest extends TestCase
             ['Simple Icons 免責聲明', 'https://github.com/simple-icons/simple-icons/blob/master/DISCLAIMER.md', 'github.com/simple-icons/simple-icons/blob/master/DISCLAIMER.md', 'document'],
             ['https://example.org/no-label', 'https://example.org/no-label', 'example.org/no-label', 'document'],
         ], $cited->map(fn (Documentation $d) => [$d->title, $d->url, $d->citation_key, $d->scope->name])->values()->all());
-        // 只存正向
-        $this->assertSame(['references'], $this->edges($articleId)->pluck('relation.name')->unique()->values()->all());
+        // 只存主詞是文件的那個方向
+        $this->assertSame(['documentReferencedBy'], $this->edges($articleId)->pluck('relation.name')->unique()->values()->all());
     }
 
     /**
@@ -116,11 +120,10 @@ class ArticleSourceCitationsTest extends TestCase
     {
         $sources = ['- A：https://example.com/a', '- [B](https://example.com/b)'];
         $articleId = $this->importArticle('post-a', $sources);
-        // 只比被引用的文件：文章本身內文變了，updated_at 本來就會更新
-        $citedDocuments = fn () => Documentation::whereKeyNot($articleId)->orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray();
+        $citedDocuments = fn () => Documentation::orderBy('id')->get(['id', 'title', 'url', 'status', 'citation_key', 'updated_at'])->toArray();
         $documents = $citedDocuments();
         $this->assertCount(2, $documents);
-        $edges = EntityRelation::orderBy('id')->get()->toArray();
+        $edges = DocumentationImplementationLink::orderBy('id')->get()->toArray();
         $this->assertCount(2, $edges);
 
         // 時間往後推，文件或邊被重寫過的話 updated_at 一定看得出來，不看測試剛好跑在同一秒內
@@ -131,12 +134,12 @@ class ArticleSourceCitationsTest extends TestCase
         }
 
         $this->assertSame($documents, $citedDocuments());
-        $this->assertSame($edges, EntityRelation::orderBy('id')->get()->toArray());
+        $this->assertSame($edges, DocumentationImplementationLink::orderBy('id')->get()->toArray());
 
         // 直接再跑一次同步也一樣：沒有新文件、沒有新邊、沒有刪邊
         $this->captureLogs();
-        $this->assertSame([], app(ArticleCitationLinker::class)->sync(Documentation::findOrFail($articleId)));
-        $this->assertSame($edges, EntityRelation::orderBy('id')->get()->toArray());
+        $this->assertSame([], app(ArticleCitationLinker::class)->sync(Implementation::findOrFail($articleId)));
+        $this->assertSame($edges, DocumentationImplementationLink::orderBy('id')->get()->toArray());
         $this->assertSame([], $this->citationSyncLogs());
     }
 
@@ -171,7 +174,7 @@ class ArticleSourceCitationsTest extends TestCase
         $this->assertEquals($before, DB::table('documentations')->where('id', $react->id)->first());
         $this->assertNull($react->fresh()->citation_key);
         // 只為 react.dev/learn 新建一筆
-        $this->assertSame($count + 2, Documentation::count());
+        $this->assertSame($count + 1, Documentation::count());
         $this->assertSame('react.dev/learn', $cited->last()->citation_key);
     }
 
@@ -199,14 +202,14 @@ class ArticleSourceCitationsTest extends TestCase
         $articleId = $this->importArticle('post-a', ['- A：https://example.com/a', '- B：https://example.com/b']);
         $otherId = $this->importArticle('post-b', ['- B：https://example.com/b']);
         [$a, $b] = $this->citedDocuments($articleId)->all();
-        $keptEdge = $this->edges($articleId)->firstWhere('object_id', $a->id);
+        $keptEdge = $this->edges($articleId)->firstWhere('documentation_id', $a->id);
         // 同一篇文章用其他述詞連出去的邊（例如之後手動加的）不在同步範圍內
-        $other = EntityRelation::create(['entity_type' => 'documentation', 'subject_id' => $articleId, 'object_id' => $b->id, 'relation_id' => Relation::where('name', 'isReferencedBy')->value('id')]);
+        $other = DocumentationImplementationLink::create(['documentation_id' => $b->id, 'implementation_id' => $articleId, 'relation_id' => Relation::where('name', 'documents')->value('id')]);
 
         $this->importArticle('post-a', ['- A：https://example.com/a'], '第二版。', 'update');
 
         $this->assertSame([$keptEdge->id], $this->edges($articleId)->pluck('id')->all());
-        $this->assertNotNull(EntityRelation::find($other->id));
+        $this->assertNotNull(DocumentationImplementationLink::find($other->id));
         $this->assertSame([$b->id], $this->citedDocuments($otherId)->pluck('id')->all());
         $this->assertNotNull(Documentation::find($b->id));
     }
@@ -228,7 +231,7 @@ class ArticleSourceCitationsTest extends TestCase
 
         // 已發布的文章更新時也引用它：公開
         $publishedId = $this->importArticle('post-published', ['- 別的說明：https://example.com/only-draft']);
-        Documentation::whereKey($publishedId)->update(['status' => Documentation::STATUS_PUBLISHED]);
+        Implementation::whereKey($publishedId)->update(['is_visible' => true]);
         $this->importArticle('post-published', ['- 別的說明：https://example.com/only-draft'], '第二版。', 'update');
         $this->assertSame(Documentation::STATUS_PUBLISHED, (int) $cited->fresh()->status);
         $this->asGuest(fn () => $this->getJson("/api/documentations/{$cited->id}")->assertOk());
@@ -243,8 +246,8 @@ class ArticleSourceCitationsTest extends TestCase
     public function test_soft_deleted_citing_article_does_not_publish(): void
     {
         $publishedId = $this->importArticle('post-published', ['- 說明：https://example.com/a']);
-        Documentation::whereKey($publishedId)->update(['status' => Documentation::STATUS_PUBLISHED]);
-        Documentation::findOrFail($publishedId)->delete();
+        Implementation::whereKey($publishedId)->update(['is_visible' => true]);
+        Implementation::findOrFail($publishedId)->delete();
 
         $draftId = $this->importArticle('post-draft', ['- 說明：https://example.com/a']);
 
@@ -288,13 +291,13 @@ class ArticleSourceCitationsTest extends TestCase
 
         $this->assertNotNull($inserted);
         $this->assertSame([], $response->json('data.0.warnings'));
-        $articleId = $response->json('data.0.documentation_id');
+        $articleId = $response->json('data.0.article_id');
         $this->assertSame([(int) $inserted, Documentation::where('citation_key', 'example.com/after')->value('id')], $this->citedDocuments($articleId)->pluck('id')->all());
         $this->assertSame(1, Documentation::withTrashed()->where('citation_key', 'example.com/race')->count());
         $this->assertSame('另一個請求建的', Documentation::find($inserted)->title);
         // 撞到之後的寫入（後面那一項、段落單位、來源欄位）都在：外層的 transaction 沒有被弄壞
-        $this->assertSame('example-owner/example-articles', Documentation::findOrFail($articleId)->source_repo);
-        $this->assertTrue(Documentation::findOrFail($articleId)->units()->exists());
+        $this->assertSame('example-owner/example-articles', Implementation::findOrFail($articleId)->articleContent->source_repo);
+        $this->assertTrue(Implementation::findOrFail($articleId)->units()->exists());
     }
 
     #[TestDox('引用的文件已在後台刪除：不復活、不另建，回警告，不連')]
@@ -311,7 +314,7 @@ class ArticleSourceCitationsTest extends TestCase
             ->assertJsonPath('data.0.warnings.0.line', 11);
         $this->assertSame($count, Documentation::withTrashed()->count());
         $this->assertTrue($a->fresh()->trashed());
-        $this->assertSame([$b->id], $this->edges($articleId)->pluck('object_id')->map(fn ($id) => (int) $id)->all());
+        $this->assertSame([$b->id], $this->edges($articleId)->pluck('documentation_id')->map(fn ($id) => (int) $id)->all());
     }
 
     #[TestDox('去重鍵超過 255 字的網址不建文件，回警告（原稿的行號）並記 log；同一篇其他網址照常')]
@@ -326,7 +329,7 @@ class ArticleSourceCitationsTest extends TestCase
         // front matter 4 行、標題、空行、導言、空行、來源標題、空行，第 11 行是第一項
         $response->assertJsonPath('data.0.warnings.0.code', 'citation_key_too_long')
             ->assertJsonPath('data.0.warnings.0.line', 11);
-        $this->assertSame(['example.com/ok'], $this->citedDocuments($response->json('data.0.documentation_id'))->pluck('citation_key')->all());
+        $this->assertSame(['example.com/ok'], $this->citedDocuments($response->json('data.0.article_id'))->pluck('citation_key')->all());
         $logged = array_values(array_filter($this->capturedLogs, fn (MessageLogged $m) => $m->level === 'warning' && str_contains($m->message, '文章引文')));
         $this->assertCount(1, $logged);
         $this->assertSame(11, $logged[0]->context['line']);
@@ -373,8 +376,38 @@ class ArticleSourceCitationsTest extends TestCase
         $this->assertSame([$this->baseLevel], array_values(array_unique($this->fetchLevels)));
         $this->assertSame(
             ['頁面的官方標題', '連不上的', '不見了的', 'https://example.com/no-label-and-down', 'Lost in the Middle', 'Analogy considered harmful'],
-            $this->citedDocuments($response->json('data.0.documentation_id'))->pluck('title')->all(),
+            $this->citedDocuments($response->json('data.0.article_id'))->pluck('title')->all(),
         );
+    }
+
+    #[TestDox('匯入抓標題的期間，要更新或連結的文章被刪除：回 409 或 422，什麼都不寫')]
+    public function test_an_article_deleted_while_titles_are_fetched_is_not_written(): void
+    {
+        $articleId = $this->importArticle('post-a', ['- A：https://example.com/a']);
+        $linked = $this->importArticle('post-b', ['- A：https://example.com/a']);
+        DB::table('article_contents')->where('implementation_id', $linked)->update(['source_repo' => null, 'source_key' => null]);
+        $update = self::article('post-a', '不會寫入', self::sources(['- 晚到：https://example.com/late']));
+        $link = self::article('post-c', '要連結的');
+        $create = self::article('post-d', '同一批的新文章', self::sources(['- 晚到：https://example.com/late']));
+        $commit = $this->publishSourceFiles(['post-a.md' => $update, 'post-c.md' => $link, 'post-d.md' => $create]);
+        $deleted = null;
+        $this->fakeCitedPages(['https://example.com/late' => function () use (&$deleted) {
+            DB::table('implementations')->where('id', $deleted)->update(['deleted_at' => now()]);
+
+            return Http::response('', 404);
+        }]);
+        $count = Implementation::withTrashed()->count();
+
+        $deleted = $articleId;
+        $this->import([$this->item('post-a', $update, 'update')], $commit)->assertConflict();
+        $deleted = $linked;
+        $this->import([$this->item('post-c', $link, 'link', ['article_id' => $linked]), $this->item('post-d', $create, 'create')], $commit)
+            ->assertUnprocessable()->assertJsonValidationErrors(['items.0.article_id']);
+
+        $this->assertSame($count, Implementation::withTrashed()->count());
+        $this->assertSame(0, Implementation::withTrashed()->where('title', '不會寫入')->count());
+        $this->assertSame(0, Documentation::where('citation_key', 'example.com/late')->count());
+        $this->assertNull(DB::table('article_contents')->where('implementation_id', $linked)->value('source_key'));
     }
 
     #[TestDox('作者在來源節指定的標題優先，那一頁不去抓')]
@@ -422,28 +455,28 @@ class ArticleSourceCitationsTest extends TestCase
         $this->assertSame('另一篇指定的', $a->fresh()->title);
     }
 
-    #[TestDox('找不到 references 述詞時整篇不動：不建、不刪，回警告')]
+    #[TestDox('找不到引用述詞時整篇不動：不建、不刪，回警告')]
     public function test_missing_predicate_changes_nothing(): void
     {
         $articleId = $this->importArticle('post-a', ['- A：https://example.com/a']);
-        $edges = EntityRelation::orderBy('id')->get()->toArray();
-        Relation::where('name', 'references')->update(['name' => 'referencesRenamed']);
+        $edges = DocumentationImplementationLink::orderBy('id')->get()->toArray();
+        Relation::where('name', 'documentReferencedBy')->update(['name' => 'renamed']);
         $count = Documentation::count();
 
         $response = $this->importResponse('post-a', ['- B：https://example.com/b'], '第二版。', 'update');
 
         $response->assertJsonCount(1, 'data.0.warnings')->assertJsonPath('data.0.warnings.0.code', 'citation_predicate_missing');
-        $this->assertSame($edges, EntityRelation::orderBy('id')->get()->toArray());
+        $this->assertSame($edges, DocumentationImplementationLink::orderBy('id')->get()->toArray());
         $this->assertSame($count, Documentation::count());
-        $this->assertSame($articleId, $response->json('data.0.documentation_id'));
+        $this->assertSame($articleId, $response->json('data.0.article_id'));
     }
 
-    #[TestDox('references 棄用而沒有改用對象時不建邊，回警告；有改用對象時用改用對象，舊述詞的邊算同一件事')]
+    #[TestDox('引用述詞棄用而沒有改用對象時不建邊，回警告；有改用對象時用改用對象，舊述詞的邊算同一件事')]
     public function test_deprecated_predicate(): void
     {
         $articleId = $this->importArticle('post-a', ['- A：https://example.com/a']);
         $old = $this->edges($articleId)->sole();
-        $references = Relation::where('name', 'references')->firstOrFail();
+        $references = Relation::where('name', 'documentReferencedBy')->firstOrFail();
         DB::table('relations')->whereIn('id', [$references->id, $references->reverse_id])->update(['deprecated_at' => now()]);
 
         $this->importResponse('post-a', ['- A：https://example.com/a', '- B：https://example.com/b'], '第二版。', 'update')
@@ -451,7 +484,7 @@ class ArticleSourceCitationsTest extends TestCase
         $this->assertSame([$old->id], $this->edges($articleId)->pluck('id')->all());
 
         // 指定改用對象：沿用舊邊，不重建；新的一項用改用對象
-        $next = Relation::create(['subject_id' => $references->subject_id, 'object_id' => $references->object_id, 'class_number' => '00', 'call_number' => '90', 'name' => 'referencesNext']);
+        $next = Relation::create(['subject_id' => $references->subject_id, 'object_id' => $references->object_id, 'class_number' => '32', 'call_number' => '99', 'name' => 'documentReferencedByNext']);
         DB::table('relations')->where('id', $references->id)->update(['replaced_by_id' => $next->id]);
 
         $this->importResponse('post-a', ['- A：https://example.com/a', '- B：https://example.com/b'], '第三版。', 'update')
@@ -461,15 +494,20 @@ class ArticleSourceCitationsTest extends TestCase
         $this->assertSame([$references->id, $next->id], $edges->pluck('relation_id')->map(fn ($id) => (int) $id)->all());
     }
 
-    #[TestDox('引用自己的網址（文章本身的 url）不建自己連自己的邊')]
-    public function test_self_citation_is_skipped(): void
+    #[TestDox('文章的編號跟被引用文件的編號相同時照樣建立引用：那是兩張表，不是引用自己')]
+    public function test_a_cited_document_may_have_the_same_number_as_the_article(): void
     {
-        $articleId = $this->importArticle('post-a', ['- 先建好文章：https://example.com/x']);
-        Documentation::whereKey($articleId)->update(['url' => 'https://example.com/self']);
+        $id = 5001;
+        $cited = Documentation::factory()->create(['id' => $id, 'type' => Scope::where('name', 'document')->value('id'), 'url' => 'https://example.com/same', 'status' => Documentation::STATUS_DRAFT]);
+        Implementation::factory()->create(['id' => $id - 1]);
+        if (DB::getDriverName() === 'pgsql') {
+            DB::statement("SELECT setval(pg_get_serial_sequence('implementations', 'id'), ".($id - 1).')');
+        }
 
-        $this->importArticle('post-a', ['- 自己：https://example.com/self'], '第二版。', 'update');
+        $articleId = $this->importArticle('post-a', ['- 同編號：https://example.com/same']);
 
-        $this->assertSame([], $this->edges($articleId)->all());
+        $this->assertSame($id, $articleId);
+        $this->assertSame([$cited->id], $this->citedDocuments($articleId)->pluck('id')->all());
     }
 
     #[TestDox('找不到 document 分類時丟 LogicException（不是唯一約束的例外），整批匯入不寫')]
@@ -481,7 +519,7 @@ class ArticleSourceCitationsTest extends TestCase
         $this->importResponse('post-a', ['- A：https://example.com/a'], assertOk: false)->assertServerError();
 
         $this->assertSame($count, Documentation::count());
-        $this->assertSame(0, EntityRelation::count());
+        $this->assertSame(0, DocumentationImplementationLink::count());
     }
 
     #[TestDox('連結（link）不讀內容，不同步引文')]
@@ -494,7 +532,7 @@ class ArticleSourceCitationsTest extends TestCase
 
         $this->import([$this->item('post-a', $content, 'link', ['documentation_id' => $existing->id])], $commit)->assertOk();
 
-        $this->assertSame(0, EntityRelation::count());
+        $this->assertSame(0, DocumentationImplementationLink::count());
         $this->assertSame(0, Documentation::whereNotNull('citation_key')->count());
     }
 
@@ -518,16 +556,16 @@ class ArticleSourceCitationsTest extends TestCase
 
         $codes = collect($response->json('data'))->flatMap(fn (array $item) => array_column($item['warnings'], 'code'))->filter(fn (string $code) => str_starts_with($code, 'citation_'));
         $this->assertSame([], $codes->values()->all());
-        $this->assertSame($documents + 10 + 139, Documentation::count());
+        $this->assertSame($documents + 139, Documentation::count());
         $this->assertSame(139, Documentation::whereNotNull('citation_key')->count());
-        $this->assertSame(142, EntityRelation::where('relation_id', Relation::where('name', 'references')->value('id'))->count());
+        $this->assertSame(142, DocumentationImplementationLink::where('relation_id', Relation::where('name', 'documentReferencedBy')->value('id'))->count());
         $this->assertSame(['document' => 132, 'repository' => 7], Documentation::whereNotNull('citation_key')->with('scope')->get()->countBy('scope.name')->sortKeys()->all());
         // 匯入的文章一律是草稿，被引用的文件也都是草稿
         $this->assertSame(0, Documentation::whereNotNull('citation_key')->where('status', Documentation::STATUS_PUBLISHED)->count());
 
         // 文章發布後再更新一次：文件與邊不變，被引用的文件跟著公開
-        Documentation::whereNotNull('source_key')->update(['status' => Documentation::STATUS_PUBLISHED]);
-        $edges = EntityRelation::orderBy('id')->pluck('id')->all();
+        Implementation::articles()->update(['is_visible' => true]);
+        $edges = DocumentationImplementationLink::orderBy('id')->pluck('id')->all();
         $updated = [];
         foreach ($files as $name => $content) {
             $updated[$name] = $content."\n補一行。\n";
@@ -539,8 +577,8 @@ class ArticleSourceCitationsTest extends TestCase
         }
         $this->import($items, $commit)->assertOk();
 
-        $this->assertSame($documents + 10 + 139, Documentation::count());
-        $this->assertSame($edges, EntityRelation::orderBy('id')->pluck('id')->all());
+        $this->assertSame($documents + 139, Documentation::count());
+        $this->assertSame($edges, DocumentationImplementationLink::orderBy('id')->pluck('id')->all());
         $this->assertSame(139, Documentation::whereNotNull('citation_key')->where('status', Documentation::STATUS_PUBLISHED)->count());
     }
 
@@ -577,20 +615,19 @@ class ArticleSourceCitationsTest extends TestCase
      */
     private function importArticle(string $slug, array $sources, string $lead = '導言。', string $action = 'create'): int
     {
-        return (int) $this->importResponse($slug, $sources, $lead, $action)->json('data.0.documentation_id');
+        return (int) $this->importResponse($slug, $sources, $lead, $action)->json('data.0.article_id');
     }
 
     /**
-     * 這篇文章用 references（含沿改用解析到它的述詞）連出去的邊，依 id 排序。
+     * 這篇文章的引用邊（述詞含沿改用解析到 `documentReferencedBy` 的），依 id 排序。
      *
-     * @return Collection<int, EntityRelation>
+     * @return Collection<int, DocumentationImplementationLink>
      */
     private function edges(int $articleId)
     {
-        return EntityRelation::with('relation')
-            ->where('entity_type', 'documentation')
-            ->where('subject_id', $articleId)
-            ->whereIn('relation_id', Relation::withTrashed()->whereIn('name', ['references', 'referencesNext'])->pluck('id'))
+        return DocumentationImplementationLink::with('relation')
+            ->where('implementation_id', $articleId)
+            ->whereIn('relation_id', Relation::withTrashed()->whereIn('name', ['documentReferencedBy', 'documentReferencedByNext'])->pluck('id'))
             ->orderBy('id')
             ->get();
     }
@@ -602,7 +639,7 @@ class ArticleSourceCitationsTest extends TestCase
      */
     private function citedDocuments(int $articleId)
     {
-        $ids = $this->edges($articleId)->pluck('object_id')->map(fn ($id) => (int) $id)->all();
+        $ids = $this->edges($articleId)->pluck('documentation_id')->map(fn ($id) => (int) $id)->all();
         $documents = Documentation::withTrashed()->with('scope')->whereIn('id', $ids)->get()->keyBy('id');
 
         return collect($ids)->map(fn (int $id) => $documents[$id])->values();

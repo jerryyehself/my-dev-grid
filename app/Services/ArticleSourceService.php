@@ -5,14 +5,14 @@ namespace App\Services;
 use App\Exceptions\ArticleSourceException;
 use App\Logging\AdminAudit;
 use App\Models\Documentation;
-use App\Models\Scope;
+use App\Models\Implementation;
 use Carbon\Exceptions\InvalidFormatException;
-use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -20,8 +20,10 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 /**
- * 從文章來源 repo（`config('services.github_articles')`）列出可匯入的文章、把選定的文章匯入成
- * `documentations`。
+ * 從文章來源 repo（`config('services.github_articles')`）列出可匯入的文章、把選定的文章匯入站上。
+ *
+ * 文章有兩種存法（見 `ArticleReader`），來源欄位跟著內文放：新文章存成作品；更新與連結寫在那篇文章目前存放的
+ * 地方。對上站上的文章時兩邊都看（`sourceRows()`、`possibleMatches()`），搬移之後不會把已經有的文章當成新的。
  *
  * 讀 GitHub 的方式：
  * - 清單：先取分支最新的 commit，再用 Trees API（recursive）一次拿到所有 `.md` 檔的路徑、
@@ -102,6 +104,7 @@ final class ArticleSourceService
         private readonly ArticleCitationLinker $citationLinker,
         private readonly ArticleChangeSummary $changeSummary,
         private readonly ArticleReader $articleReader,
+        private readonly DocumentationWriter $writer,
     ) {}
 
     /**
@@ -123,13 +126,13 @@ final class ArticleSourceService
             array_filter($entries, fn (array $entry) => in_array($entry['status'], [self::STATUS_CHANGED, self::STATUS_CONFLICT], true)),
         )));
 
-        $articleIds = $this->articleReader->currentIds(collect(array_column($entries, 'row'))->filter());
+        $post = Documentation::articleTypeId();
 
         return [
             'repo' => $config['repo'],
             'commit_sha' => $commit['sha'],
             'fetched_at' => date('Y-m-d H:i:s', $fetchedAt),
-            'items' => array_map(fn (array $entry) => $this->present($entry, $articleIds, $changes[$entry['row']?->id] ?? null), $entries),
+            'items' => array_map(fn (array $entry) => $this->present($entry, $post, $entry['row'] === null ? null : $changes[ArticleChangeSummary::key($entry['row'])] ?? null), $entries),
         ];
     }
 
@@ -201,22 +204,21 @@ final class ArticleSourceService
         foreach ($results as $result) {
             AdminAudit::articleSourceImported(
                 $result['action'] === self::ACTION_LINK ? 'link' : 'import',
-                $result['documentation'],
+                $result['article'],
                 $result['key'],
                 $result['blob_sha'],
                 $commit['sha'],
             );
         }
 
-        $articleIds = $this->articleReader->currentIds(collect(array_column($results, 'documentation')));
+        $post = Documentation::articleTypeId();
 
         return array_map(fn (array $result) => [
             'key' => $result['key'],
             'action' => $result['action'],
-            'documentation_id' => $result['documentation_id'],
-            'article_id' => $articleIds[$result['documentation_id']] ?? null,
-            'title' => $result['title'],
-            'published' => $result['published'],
+            ...self::siteIds($result['article'], $post),
+            'title' => $result['article']->title,
+            'published' => $result['article']->isPublished(),
             'warnings' => $result['warnings'],
         ], $results);
     }
@@ -294,23 +296,26 @@ final class ArticleSourceService
 
                     // 請求驗證已經確認兩個欄位只帶了一個；錯誤報在有帶的那個欄位上
                     $idField = isset($item['article_id']) ? 'article_id' : 'documentation_id';
-                    $target = Documentation::withTrashed()->lockForUpdate()->find((int) $item[$idField]);
-                    // 用 article_id 指定的一定要是文章；documentation_id 照舊不看分類
-                    if ($target === null || $target->trashed() || ($idField === 'article_id' && ! $target->isArticle())) {
+                    // 用 article_id 指定的一定要是文章，存在哪裡都可以；documentation_id 只看文件，照舊不看分類
+                    $target = $idField === 'article_id'
+                        ? $this->articleReader->findByCurrentId((int) $item[$idField])
+                        : Documentation::find((int) $item[$idField]);
+                    if ($target === null || ! $this->writer->lockCurrent($target)) {
                         throw ValidationException::withMessages([
                             "items.{$i}.{$idField}" => ['要連結的文章不存在或已刪除。'],
                         ]);
                     }
                     // 同名欄位重複由請求驗證的 distinct 擋；這裡擋兩項各用一個欄位指到同一篇
-                    if (isset($linking[$target->id])) {
+                    if (isset($linking[ArticleChangeSummary::key($target)])) {
                         throw ValidationException::withMessages([
                             "items.{$i}.{$idField}" => ['同一篇文章不能連結到兩個來源檔案。'],
                         ]);
                     }
-                    $linking[$target->id] = true;
+                    $linking[ArticleChangeSummary::key($target)] = true;
                     // 只能連到還沒有來源的文章，或同一個 repo 裡 slug 已經不在的文章（slug 改名後重新連結）
-                    $linkable = $target->source_key === null
-                        || ($target->source_repo === $config['repo'] && ! in_array($target->source_key, $presentKeys, true));
+                    $linked = $target->articleFields();
+                    $linkable = $linked->source_key === null
+                        || ($linked->source_repo === $config['repo'] && ! in_array($linked->source_key, $presentKeys, true));
                     if (! $linkable) {
                         $conflicts["items.{$i}.{$idField}"] = ['這篇文章已經連結到其他來源檔案。'];
                         break;
@@ -322,14 +327,13 @@ final class ArticleSourceService
         if ($unverified !== []) {
             // 不寫內文與標題，只記文章 id 與比對結果：要數得出這種情況多常發生
             Log::warning('文章匯入：判斷不出來源 commit 的先後，沒有確認，整批不寫入。', [
-                'items' => array_values(array_map(fn (array $u) => ['documentation_id' => $u['row']->id, 'relation' => $u['relation']], $unverified)),
+                'items' => array_values(array_map(fn (array $u) => [NomenRecorder::articleContext($u['row']).'_id' => $u['row']->id, 'relation' => $u['relation']], $unverified)),
             ]);
         }
         if ($conflicts !== []) {
             throw ArticleSourceException::conflict($conflicts, self::unverifiedCommits($unverified));
         }
 
-        $post = null;
         $results = [];
         foreach ($requested as $i => $item) {
             $file = $validFiles[$item['key']];
@@ -345,40 +349,46 @@ final class ArticleSourceService
             if ($item['action'] === self::ACTION_LINK) {
                 // 連結：只寫來源欄位，內文與標題維持站上的版本；以站上目前的標題、日期與內文當作「匯入時的內容」，
                 // 之後站上再改才算有修改
-                $documentation = $targets[$i];
-                $documentation->forceFill($source + ['source_body_hash' => self::importedContentHash($documentation)])->save();
+                $article = $targets[$i];
+                $article->articleFields()->forceFill($source + ['source_body_hash' => self::importedContentHash($article)])->save();
                 $warnings = [];
             } else {
-                $article = $articles[$i];
-                $fields = ['title' => $article['title'], 'body' => $article['body']];
-                if ($article['creation_date'] !== null) {
-                    $fields['creation_date'] = $article['creation_date'];
+                $parsed = $articles[$i];
+                $fields = ['body' => $parsed['body']] + $source;
+                if ($parsed['creation_date'] !== null) {
+                    $fields['creation_date'] = $parsed['creation_date'];
                 }
 
                 if ($item['action'] === self::ACTION_CREATE) {
-                    $post ??= Scope::where('name', 'post')->orderBy('id')->first() ?? throw ArticleSourceException::postScopeMissing();
-                    $documentation = new Documentation($fields + ['type' => $post->id, 'status' => Documentation::STATUS_DRAFT]);
+                    if (Implementation::articleTypeId() === null) {
+                        throw ArticleSourceException::articleScopeMissing();
+                    }
+                    $article = $this->writer->insertArticle(
+                        ['title' => $parsed['title'], 'is_visible' => false],
+                        $fields + ['source_body_hash' => self::contentHash($parsed['title'], $parsed['creation_date'], $parsed['body'])],
+                    );
                 } else {
                     // 發布狀態不動：已發布的文章直接換成新內容，草稿維持草稿
-                    $documentation = $targets[$i]->fill($fields);
+                    $article = $targets[$i];
+                    $article->title = $parsed['title'];
+                    $article->articleFields()->forceFill($fields);
+                    // 來源沒有 creation_date 時日期維持站上的值，所以雜湊要用寫入後的這一列算，不能只用來源的內容
+                    $article->articleFields()->forceFill(['source_body_hash' => self::importedContentHash($article)])->save();
+                    // 存成文件時標題已經跟上面一起存了，這裡沒有變動；存成作品時標題在另一列
+                    $article->save();
                 }
 
-                // 來源沒有 creation_date 時日期維持站上的值，所以雜湊要用寫入後的這一列算，不能只用來源的內容
-                $documentation->forceFill($source + ['source_body_hash' => self::importedContentHash($documentation)])->save();
                 // 連結只新增、不刪除；警告跟內容掃描的警告放在一起回報
-                $warnings = [...$this->warnings($article), ...$this->aboutLinker->link($documentation, $article['about'])];
-                $this->unitSync->sync($documentation);
+                $warnings = [...$this->warnings($parsed), ...$this->aboutLinker->link($article, $parsed['about'])];
+                $this->unitSync->sync($article);
                 // 引文跟 about 不同：原稿拿掉一項來源，那條邊也會刪掉（見 ArticleCitationLinker）
-                $warnings = [...$warnings, ...$this->citationLinker->sync($documentation, $article['body_line'], $citationTitles)];
+                $warnings = [...$warnings, ...$this->citationLinker->sync($article, $parsed['body_line'], $citationTitles)];
             }
 
             $results[] = [
                 'key' => $item['key'],
                 'action' => $item['action'],
-                'documentation' => $documentation,
-                'documentation_id' => $documentation->id,
-                'title' => $documentation->title,
-                'published' => $documentation->isPublished(),
+                'article' => $article,
                 'blob_sha' => $file['sha'],
                 'warnings' => $warnings,
             ];
@@ -400,9 +410,8 @@ final class ArticleSourceService
         // 路徑與 blob 都跟上次匯入時相同的檔案不用下載：內容沒變，slug 就是當時記下的那個
         $known = [];
         foreach ($this->sourceRows($config['repo']) as $row) {
-            if ($row->source_key !== null) {
-                $known[$row->source_path."\0".$row->source_blob_sha] = $row->source_key;
-            }
+            $source = $row->articleFields();
+            $known[$source->source_path."\0".$source->source_blob_sha] = $source->source_key;
         }
 
         $files = [];
@@ -477,12 +486,12 @@ final class ArticleSourceService
      * 把檔案對上資料庫裡的文章，決定每一項的狀態；再加上站上有連結、repo 裡已經沒有的文章。
      *
      * @param  list<array<string, mixed>>  $files
-     * @param  Collection<int, Documentation>  $rows  這個 repo 的來源列，含已軟刪除的
+     * @param  Collection<int, Documentation|Implementation>  $rows  這個 repo 的來源列（`sourceRows()`），含已軟刪除的
      * @return list<array<string, mixed>>
      */
     private function classify(array $files, Collection $rows): array
     {
-        $byKey = $rows->keyBy('source_key');
+        $byKey = $rows->keyBy(fn (Documentation|Implementation $row) => $row->articleFields()->source_key);
         $presentKeys = array_flip(array_filter(array_column($files, 'key'), 'is_string'));
         $invalidPaths = [];
         foreach ($files as $file) {
@@ -495,13 +504,7 @@ final class ArticleSourceService
             fn (array $file) => $file['invalid'] === null && ! $byKey->has($file['key']) ? $file['title'] : null,
             $files,
         ))));
-        $possibleMatches = $unlinkedTitles === [] ? collect() : Documentation::query()
-            ->whereNull('source_key')
-            ->whereIn('title', $unlinkedTitles)
-            ->orderBy('id')
-            ->get()
-            ->unique('title')
-            ->keyBy('title');
+        $possibleMatches = $unlinkedTitles === [] ? collect() : $this->possibleMatches($unlinkedTitles);
 
         $entries = [];
         foreach ($files as $file) {
@@ -510,7 +513,7 @@ final class ArticleSourceService
             if ($file['invalid'] !== null) {
                 $entry['row'] = $file['key'] !== null
                     ? $byKey->get($file['key'])
-                    : $rows->first(fn (Documentation $row) => ! $row->trashed() && $row->source_path === $file['path']);
+                    : $rows->first(fn (Documentation|Implementation $row) => ! $row->trashed() && $row->articleFields()->source_path === $file['path']);
                 $entries[] = $entry;
 
                 continue;
@@ -522,7 +525,7 @@ final class ArticleSourceService
                 $entry['title'] ??= $row->title;
                 $entry['status'] = match (true) {
                     $row->trashed() => self::STATUS_SITE_DELETED,
-                    $row->source_blob_sha === $file['sha'] => self::STATUS_UNCHANGED,
+                    $row->articleFields()->source_blob_sha === $file['sha'] => self::STATUS_UNCHANGED,
                     self::siteEdited($row) => self::STATUS_CONFLICT,
                     default => self::STATUS_CHANGED,
                 };
@@ -536,13 +539,14 @@ final class ArticleSourceService
         }
 
         foreach ($rows as $row) {
-            if ($row->trashed() || isset($presentKeys[$row->source_key]) || isset($invalidPaths[$row->source_path])) {
+            $source = $row->articleFields();
+            if ($row->trashed() || isset($presentKeys[$source->source_key]) || isset($invalidPaths[$source->source_path])) {
                 continue;
             }
             $entries[] = [
-                'path' => $row->source_path,
+                'path' => $source->source_path,
                 'sha' => null,
-                'key' => $row->source_key,
+                'key' => $source->source_key,
                 'title' => $row->title,
                 'invalid' => null,
                 'warnings' => [],
@@ -558,11 +562,11 @@ final class ArticleSourceService
 
     /**
      * @param  array<string, mixed>  $entry
-     * @param  array<int, int>  $articleIds  文件的 id => 文章目前的編號（`ArticleReader::currentIds()`）
+     * @param  int|null  $post  `Documentation::articleTypeId()`，清單只查一次
      * @param  array{reason: array<string, mixed>, paragraphs: array<string, mixed>|null}|null  $change  `changed`、`conflict` 才有
      * @return array<string, mixed>
      */
-    private function present(array $entry, array $articleIds, ?array $change = null): array
+    private function present(array $entry, ?int $post, ?array $change = null): array
     {
         $row = $entry['row'];
 
@@ -573,8 +577,7 @@ final class ArticleSourceService
             'title' => $entry['title'],
             'status' => $entry['status'],
             'site_version' => $entry['status'] === self::STATUS_CONFLICT ? self::importedContentHash($row) : null,
-            'documentation_id' => $row?->id,
-            'article_id' => $articleIds[$row?->id] ?? null,
+            ...self::siteIds($row, $post),
             'published' => $row === null || $row->trashed() ? null : $row->isPublished(),
             'reason' => $entry['invalid'],
             'reason_message' => $entry['invalid'] === null ? null : self::reasonMessage($entry),
@@ -582,6 +585,20 @@ final class ArticleSourceService
             'change_reason' => $change['reason'] ?? null,
             'paragraph_summary' => $change['paragraphs'] ?? null,
         ];
+    }
+
+    /**
+     * 站上那一篇的兩個編號欄位。`article_id` 是文章端點的編號；`documentation_id` 只有還存成文件的才有。
+     *
+     * @return array{documentation_id: int|null, article_id: int|null}
+     */
+    private static function siteIds(Documentation|Implementation|null $row, ?int $post): array
+    {
+        return match (true) {
+            $row === null => ['documentation_id' => null, 'article_id' => null],
+            $row instanceof Implementation => ['documentation_id' => null, 'article_id' => $row->id],
+            default => ['documentation_id' => $row->id, 'article_id' => $post !== null && (int) $row->type === $post ? $row->id : null],
+        };
     }
 
     /**
@@ -597,18 +614,55 @@ final class ArticleSourceService
     }
 
     /**
-     * 這個 repo 的來源列（含已軟刪除的：刪掉的文章也佔著它的 slug，不能被重新匯入）。
+     * 這個 repo 的來源列，兩種存法都有（含已軟刪除的：刪掉的文章也佔著它的 slug，不能被重新匯入），一個 slug 一筆。
      *
-     * @return Collection<int, Documentation>
+     * 文章搬到作品之後，`documentations` 的舊列只是軟刪除，來源欄位還在。它不代表文章被刪掉，所以同一個 slug 以
+     * 作品那一筆為準；作品之後換了 slug，舊列的 slug 也要放掉（用編號對照認出它搬過）。
+     * 先讀文件表、再讀作品表，理由同 `ArticleReader::visible()`。
+     *
+     * @return Collection<int, Documentation|Implementation>
      */
     private function sourceRows(string $repo, bool $lock = false): Collection
     {
-        return Documentation::withTrashed()
+        $documentations = Documentation::withTrashed()
             ->where('source_repo', $repo)
             ->whereNotNull('source_key')
             ->when($lock, fn ($query) => $query->lockForUpdate())
             ->orderBy('id')
-            ->get();
+            ->get()
+            ->toBase();
+        // 內容另外一句讀，不跟著鎖：鎖到作品之後才讀，拿到的一定是上一個寫入完成後的
+        $works = Implementation::withTrashed()
+            ->whereHas('articleContent', fn ($content) => $content->where('source_repo', $repo)->whereNotNull('source_key'))
+            ->when($lock, fn ($query) => $query->lockForUpdate())
+            ->orderBy('id')
+            ->get()
+            ->load('articleContent')
+            ->toBase();
+
+        $counterparts = $documentations->filter->trashed()
+            ->mapWithKeys(fn (Documentation $row) => [$row->id => ArticleIdMap::counterpart($row->id)])
+            ->filter();
+        $moved = $counterparts->isEmpty() ? collect() : $counterparts->intersect(Implementation::withTrashed()->articles()->whereKey($counterparts->values())->pluck('id'));
+
+        return $works->concat($documentations->reject(fn (Documentation $row) => $moved->has($row->id)))
+            ->unique(fn (Documentation|Implementation $row) => $row->articleFields()->source_key)
+            ->values();
+    }
+
+    /**
+     * 還沒有來源、標題跟這些原稿相同的文章，同名時作品優先，再取 id 最小的。
+     *
+     * @param  list<string>  $titles
+     * @return Collection<string, Documentation|Implementation> 以標題為鍵
+     */
+    private function possibleMatches(array $titles): Collection
+    {
+        $documentations = Documentation::query()->whereNull('source_key')->whereIn('title', $titles)->orderBy('id')->get()->toBase();
+        $works = Implementation::query()->whereHas('articleContent', fn ($content) => $content->whereNull('source_key'))
+            ->with('articleContent')->whereIn('title', $titles)->orderBy('id')->get()->toBase();
+
+        return $works->concat($documentations)->unique('title')->keyBy('title');
     }
 
     /**
@@ -639,8 +693,8 @@ final class ArticleSourceService
 
         $relations = [];
         foreach ($this->sourceRows($config['repo']) as $row) {
-            $imported = $row->source_commit_sha;
-            if (! isset($updateKeys[$row->source_key]) || ! is_string($imported) || $imported === $commitSha || isset($relations[$imported])) {
+            $imported = $row->articleFields()->source_commit_sha;
+            if (! isset($updateKeys[$row->articleFields()->source_key]) || ! is_string($imported) || $imported === $commitSha || isset($relations[$imported])) {
                 continue;
             }
             // 這個值會組進 API 網址；正常只會是匯入時驗過的 SHA，其他值不送出，當成查不到
@@ -660,9 +714,9 @@ final class ArticleSourceService
      *
      * @param  array<string, string>  $importedCommits  `importedCommitRelations()` 的結果
      */
-    private static function olderThanImported(Documentation $row, string $commitSha, array $importedCommits): ?string
+    private static function olderThanImported(Documentation|Implementation $row, string $commitSha, array $importedCommits): ?string
     {
-        $imported = $row->source_commit_sha;
+        $imported = $row->articleFields()->source_commit_sha;
         if (! is_string($imported) || $imported === $commitSha) {
             return null;
         }
@@ -685,9 +739,9 @@ final class ArticleSourceService
      *
      * @param  array<string, string>  $importedCommits  `importedCommitRelations()` 的結果
      */
-    private static function unverifiedBase(Documentation $row, string $commitSha, array $importedCommits): ?string
+    private static function unverifiedBase(Documentation|Implementation $row, string $commitSha, array $importedCommits): ?string
     {
-        $imported = $row->source_commit_sha;
+        $imported = $row->articleFields()->source_commit_sha;
         if (! is_string($imported) || $imported === $commitSha) {
             return null;
         }
@@ -714,14 +768,14 @@ final class ArticleSourceService
      * key 剛好是 0、1、2… 的物件會變成 JSON 陣列，形狀會跟著有幾項而變。
      * 站上記的值不是 SHA 格式的項目不列：請求驗證不收這種值，列出來也帶不回來。
      *
-     * @param  array<int, array{row: Documentation, relation: string}>  $unverified  請求項目的索引 => 那一篇
+     * @param  array<int, array{row: Documentation|Implementation, relation: string}>  $unverified  請求項目的索引 => 那一篇
      * @return array{unverified_commits?: list<array{index: int, commit_sha: string}>}
      */
     private static function unverifiedCommits(array $unverified): array
     {
         $commits = [];
         foreach ($unverified as $i => $u) {
-            $base = (string) $u['row']->source_commit_sha;
+            $base = (string) $u['row']->articleFields()->source_commit_sha;
             if (preg_match(self::SHA_PATTERN, $base) === 1) {
                 $commits[] = ['index' => $i, 'commit_sha' => $base];
             }
@@ -736,10 +790,12 @@ final class ArticleSourceService
      * 只記了內文雜湊的舊紀錄（這個比對納入標題與日期之前匯入的）也對不上，會判成改過：
      * 看不出那之後標題、日期有沒有被改，寧可多要求一次確認，也不要默默蓋掉。更新一次之後就是新的雜湊。
      */
-    private static function siteEdited(Documentation $row): bool
+    private static function siteEdited(Documentation|Implementation $row): bool
     {
-        return ! is_string($row->source_body_hash)
-            || ! hash_equals($row->source_body_hash, self::importedContentHash($row));
+        $imported = $row->articleFields()->source_body_hash;
+
+        return ! is_string($imported)
+            || ! hash_equals($imported, self::importedContentHash($row));
     }
 
     /**
@@ -749,7 +805,7 @@ final class ArticleSourceService
      * 覆蓋不會動到的欄位也會讓它變，會多擋。雜湊只看覆蓋會蓋掉的三個欄位，跟判斷 `conflict` 的是同一個值。
      * 沒帶（null）一律當成對不上。
      */
-    private static function sameSiteVersion(Documentation $row, ?string $expected): bool
+    private static function sameSiteVersion(Documentation|Implementation $row, ?string $expected): bool
     {
         return is_string($expected) && hash_equals(self::importedContentHash($row), $expected);
     }
@@ -762,9 +818,14 @@ final class ArticleSourceService
      * 每個值前面加上長度（NULL 寫成 `-`），欄位內容裡有什麼字元都不會讓兩組不同的值算出同一個字串。
      * public 是給測試準備「上次匯入時的狀態」用，正式程式只有這個類別呼叫。
      */
-    public static function importedContentHash(Documentation $documentation): string
+    public static function importedContentHash(Documentation|Implementation $article): string
     {
-        $fields = [$documentation->title, self::normalizedDate($documentation->creation_date), $documentation->body];
+        return self::contentHash($article->title, $article->articleFields()->creation_date, $article->articleFields()->body);
+    }
+
+    private static function contentHash(?string $title, mixed $creationDate, ?string $body): string
+    {
+        $fields = [$title, self::normalizedDate($creationDate), $body];
 
         return hash('sha256', implode("\n", array_map(
             fn (?string $value) => $value === null ? '-' : strlen($value).':'.$value,

@@ -24,7 +24,7 @@ class ImportArticleSourcesRequest extends FormRequest
      * 這裡只先確認它是整數，不合法的值不會拿去查資料庫。
      *
      * 兩個欄位只能帶一個：有 `article_id` 時不看 `documentation_id` 的規則（`exclude_with`），兩個都帶由
-     * `article_id` 的 `prohibits` 擋下；兩個都沒帶時，錯誤照舊報在 `documentation_id`。
+     * `article_id` 的 `prohibits` 擋下；兩個都沒帶時，錯誤照舊報在 `documentation_id`，訊息說明要帶的是 `article_id`。
      *
      * @return array<string, ValidationRule|array<mixed>|string>
      */
@@ -44,7 +44,7 @@ class ImportArticleSourcesRequest extends FormRequest
                 ArticleSourceService::ACTION_UPDATE,
                 ArticleSourceService::ACTION_LINK,
             ])],
-            /** 要連結的文章 id，只有 `link` 要帶。 */
+            /** 要連結的文章還存成文件時的 id，只有 `link` 可以帶。一般改用 `article_id`。 */
             'items.*.documentation_id' => [
                 'bail',
                 'exclude_with:items.*.article_id',
@@ -54,7 +54,7 @@ class ImportArticleSourcesRequest extends FormRequest
                 'min:1',
                 'distinct',
             ],
-            /** 要連結的文章目前的編號（清單項目的 `article_id`），跟 `documentation_id` 擇一，只有 `link` 可以帶。不是文章的編號回 422。 */
+            /** 要連結的文章目前的編號（清單項目的 `article_id`），`link` 要帶；只有還存成文件的文章可以改帶 `documentation_id`，兩個只能帶一個。不是文章目前的編號回 422。 */
             'items.*.article_id' => [
                 'bail',
                 'prohibited_unless:items.*.action,'.ArticleSourceService::ACTION_LINK,
@@ -79,5 +79,11 @@ class ImportArticleSourcesRequest extends FormRequest
                 'regex:/^[0-9a-f]{40}$/',
             ],
         ];
+    }
+
+    /** @return array<string, string> */
+    public function messages(): array
+    {
+        return ['items.*.documentation_id.required_if' => '要連結到哪一篇文章，請用 article_id 指定。'];
     }
 }

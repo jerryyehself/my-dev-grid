@@ -46,10 +46,10 @@ class Relation extends Model
      *
      * `isBasisFor` 不是同步寫的，是同步讀的：專案有這條連結（改作自外部 repo）就不寫技術邊。
      *
-     * `references` 是文章引文要寫的：文章 references 它來源節列的單頁（見 `ArticleCitationLinker`）。
+     * `references` 是文章存成文件時引文要寫的：文章 references 它來源節列的單頁（見 `ArticleCitationLinker`）。
      *
-     * `techniqueDiscussedBy`、`discussesProject`、`documentReferencedBy`、`referencesWork` 是文章當成
-     * 作品時匯入要寫的（還沒有程式在寫），列的是連線實際存的那個方向；反向由 isUsedByProgram() 一併算進去。
+     * `techniqueDiscussedBy`、`discussesProject`、`documentReferencedBy`、`referencesWork` 是文章存成
+     * 作品時要寫的（`referencesWork` 還沒有程式在寫），列的是連線實際存的那個方向；反向由 isUsedByProgram() 一併算進去。
      * `influencesProject` 由後台手動連，不在這裡。
      *
      * 這幾條可以棄用；棄用後程式改用它的改用對象（見 resolveByName()），所以棄用時一定要指定

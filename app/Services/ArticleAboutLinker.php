@@ -14,9 +14,14 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
 /**
  * 匯入文章時，依 front matter 的 `about_techniques`、`about_projects`（見 `ArticleSourceParser`）
- * 把文章連到站上的技術與專案。連結存在 `documentation_technique`、`documentation_implementation`，
- * 跟後台編輯器寫的是同一批連結表，述詞是 `about`（技術）與 `aboutProject`（專案），見 `RelationSeeder`；
- * 這兩條棄用後改用它們的改用對象（`Relation::resolveByName()`）。
+ * 把文章連到站上的技術與專案。跟後台編輯器寫的是同一批連結表，用哪張表、哪條述詞看文章的存法：
+ *
+ * |  | 技術 | 專案 |
+ * | --- | --- | --- |
+ * | 存成作品 | `technique_implementation`，`techniqueDiscussedBy`（技術是主詞） | `entity_relations`，`discussesProject` |
+ * | 還存成文件 | `documentation_technique`，`about` | `documentation_implementation`，`aboutProject` |
+ *
+ * 述詞見 `RelationSeeder` 與 `ArticlePredicates`；棄用後改用它們的改用對象（`Relation::resolveByName()`）。
  *
  * 只新增，不刪除也不改：
  * - 名稱不在清單上的連結一律不動，不管是後台加的還是上次匯入加的，所以拿掉 front matter 的某一項
@@ -38,7 +43,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
  */
 final class ArticleAboutLinker
 {
-    /** 種類 => [述詞名稱, 在警告裡怎麼稱呼, front matter 欄位]。 */
+    /** 種類 => [述詞名稱（文章存成文件時的），在警告裡怎麼稱呼, front matter 欄位]。 */
     private const KINDS = [
         'technique' => ['about', '技術', 'about_techniques'],
         'project' => ['aboutProject', '專案', 'about_projects'],
@@ -51,7 +56,7 @@ final class ArticleAboutLinker
      * @param  array{techniques: list<string>, projects: list<string>}  $about
      * @return list<array{code: string, message: string, line: int|null}> 警告；沒有問題就是空的
      */
-    public function link(Documentation $documentation, array $about): array
+    public function link(Documentation|Implementation $article, array $about): array
     {
         $warnings = [];
         $ancestry = null;
@@ -61,6 +66,7 @@ final class ArticleAboutLinker
                 continue;
             }
             [$predicate, $noun, $field] = self::KINDS[$kind];
+            $predicate = ArticlePredicates::nameFor($predicate, $article);
 
             // 述詞已棄用、有改用對象時改用改用對象；改用對象的主詞與受詞分類跟原述詞相同（ReplacementIsCompatible）
             $relation = Relation::resolveByName($predicate);
@@ -77,7 +83,13 @@ final class ArticleAboutLinker
             }
 
             $ancestry ??= ScopeAncestry::fromDatabase();
-            $link = $kind === 'technique' ? $documentation->techniques() : $documentation->implementations();
+            $link = match (true) {
+                $kind === 'technique' => $article->techniques(),
+                $article instanceof Implementation => $article->articleProjects(),
+                default => $article->implementations(),
+            };
+            // technique_implementation 這張表固定以技術為主詞，其他三種連結都是文章當主詞
+            $articleIsSubject = $kind === 'project' || $article instanceof Documentation;
             $candidates = $this->candidates($kind, $ancestry);
             $linked = array_flip($link->pluck($link->getRelated()->getQualifiedKeyName())->all());
 
@@ -92,8 +104,8 @@ final class ArticleAboutLinker
                     $warnings[] = self::warning('about_not_found', "{$field} 的「{$name}」找不到對應的{$noun}，沒有建立連結。");
                 } elseif (count($matches) > 1) {
                     $warnings[] = self::warning('about_ambiguous', "{$field} 的「{$name}」對上不只一筆{$noun}，沒有建立連結。");
-                } elseif (! $ancestry->matches($this->type($documentation), (int) $relation->subject_id)
-                    || ! $ancestry->matches($this->type($matches[0]), (int) $relation->object_id)) {
+                } elseif (! $ancestry->matches($this->type($article), (int) ($articleIsSubject ? $relation->subject_id : $relation->object_id))
+                    || ! $ancestry->matches($this->type($matches[0]), (int) ($articleIsSubject ? $relation->object_id : $relation->subject_id))) {
                     $warnings[] = self::warning('about_scope_mismatch', "{$field} 的「{$name}」所屬的分類不符合述詞「{$relation->name}」，沒有建立連結。");
                 } elseif (! isset($linked[$matches[0]->getKey()])) {
                     $attach[$matches[0]->getKey()] = ['relation_id' => $relation->id];
@@ -103,7 +115,7 @@ final class ArticleAboutLinker
             $this->attach($link, $attach);
         }
 
-        $this->nomens->recordArticle($documentation, $about);
+        $this->nomens->recordArticle($article, $about);
 
         return $warnings;
     }

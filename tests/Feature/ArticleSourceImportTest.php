@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\ArticleContent;
 use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Scope;
@@ -12,33 +13,43 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\Concerns\CapturesSecurityEvents;
 use Tests\Concerns\FakesArticleSourceRepo;
+use Tests\Concerns\StoredArticle;
+use Tests\Concerns\StoresArticlesEitherWay;
 use Tests\TestCase;
 
 /**
  * `POST /api/article-sources/import`：依清單的選擇匯入、更新或連結文章。
+ *
+ * 站上的文章預設存成作品；`ArticleSourceImportOfDocumentsTest` 把同一組測試換成還存成文件的文章再跑一次。
  */
 class ArticleSourceImportTest extends TestCase
 {
     use CapturesSecurityEvents;
     use FakesArticleSourceRepo;
     use RefreshDatabase;
+    use StoresArticlesEitherWay;
 
     /** 來源欄位全名：回應裡出現任何一個就是洩漏。 */
     private const SOURCE_COLUMNS = ['source_repo', 'source_key', 'source_path', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash'];
 
     private Scope $post;
 
+    private Scope $work;
+
     protected function setUp(): void
     {
         parent::setUp();
 
         $this->post = Scope::factory()->create(['name' => 'post']);
+        $this->work = Scope::factory()->create(['name' => 'work']);
         $this->configureArticleSource();
         $this->fakeGitHub();
     }
@@ -53,27 +64,32 @@ class ArticleSourceImportTest extends TestCase
 
         $response = $this->import([$this->item('first-post', $content, 'create')], $commit)->assertOk();
 
-        $id = $response->json('data.0.documentation_id');
+        $id = $response->json('data.0.article_id');
         $response->assertJsonPath('commit_sha', $commit)
             ->assertJsonPath('data.0.action', 'create')
+            ->assertJsonPath('data.0.documentation_id', null)
             ->assertJsonPath('data.0.published', false)
             ->assertJsonPath('data.0.title', '第一篇文章');
-        $documentation = Documentation::findOrFail($id);
-        $this->assertSame('第一篇文章', $documentation->title);
-        $this->assertSame("## 小節\n\n內文。\n", $documentation->body);
-        $this->assertSame(Documentation::STATUS_DRAFT, (int) $documentation->status);
-        $this->assertSame($this->post->id, (int) $documentation->type);
-        $this->assertStringStartsWith('2026-09-22', (string) $documentation->creation_date);
-        $this->assertSame($this->sourceRepo, $documentation->source_repo);
-        $this->assertSame('first-post', $documentation->source_key);
-        $this->assertSame('posts/first.md', $documentation->source_path);
-        $this->assertSame(self::blobSha($content), $documentation->source_blob_sha);
-        $this->assertSame($commit, $documentation->source_commit_sha);
-        $this->assertNotNull($documentation->source_imported_at);
+        // 新文章存成作品，不寫進文件的表
+        $this->assertSame(0, Documentation::count());
+        $work = Implementation::findOrFail($id);
+        $this->assertSame('第一篇文章', $work->title);
+        $this->assertFalse($work->is_visible);
+        $this->assertSame($this->work->id, (int) $work->type);
+        $this->assertNull($work->git_repo_id);
+        $stored = $work->articleContent;
+        $this->assertSame("## 小節\n\n內文。\n", $stored->body);
+        $this->assertStringStartsWith('2026-09-22', (string) $stored->creation_date);
+        $this->assertSame($this->sourceRepo, $stored->source_repo);
+        $this->assertSame('first-post', $stored->source_key);
+        $this->assertSame('posts/first.md', $stored->source_path);
+        $this->assertSame(self::blobSha($content), $stored->source_blob_sha);
+        $this->assertSame($commit, $stored->source_commit_sha);
+        $this->assertNotNull($stored->source_imported_at);
         // 讀回來的這一列算出的雜湊要跟寫入時記的一樣（PostgreSQL 讀回的日期多了時間），不然下次就會誤判成站上改過
-        $this->assertSame(ArticleSourceService::importedContentHash($documentation), $documentation->source_body_hash);
+        $this->assertSame(ArticleSourceService::importedContentHash($work), $stored->source_body_hash);
 
-        $this->assertImportEvent('import', $user->id, $id, 'first-post', self::blobSha($content), $commit);
+        $this->assertImportEvent('import', $user->id, $id, 'first-post', self::blobSha($content), $commit, 'implementation');
         $this->assertNotLogged('內文。');
         $this->assertNotLogged('posts/first.md');
     }
@@ -85,49 +101,49 @@ class ArticleSourceImportTest extends TestCase
         $commit = $this->publishSourceFiles(['first.md' => $content]);
         $this->actingAsOwner();
 
-        $id = $this->import([$this->item('first-post', $content, 'create')], $commit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('first-post', $content, 'create')], $commit)->assertOk()->json('data.0.article_id');
 
         $this->getJson('/api/article-sources')->assertOk()
             ->assertJsonPath('items.0.status', 'unchanged')
-            ->assertJsonPath('items.0.documentation_id', $id);
+            ->assertJsonPath('items.0.article_id', $id);
     }
 
     #[TestDox('更新已發布的文章：內容換成新版，維持已發布')]
     public function test_update_keeps_a_published_article_published(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
         $this->actingAsOwner();
 
         $this->import([$this->item('the-post', $content, 'update')], $commit)
             ->assertOk()
-            ->assertJsonPath('data.0.documentation_id', $documentation->id)
+            ->assertJsonPath('data.0.article_id', $article->id)
             ->assertJsonPath('data.0.published', true);
 
-        $documentation->refresh();
-        $this->assertSame(Documentation::STATUS_PUBLISHED, (int) $documentation->status);
-        $this->assertSame("新版內文。\n", $documentation->body);
-        $this->assertSame('新版標題', $documentation->title);
-        $this->assertSame(self::blobSha($content), $documentation->source_blob_sha);
-        $this->assertSame(ArticleSourceService::importedContentHash($documentation), $documentation->source_body_hash);
+        $article->refresh();
+        $this->assertSame(Documentation::STATUS_PUBLISHED, (int) $article->status);
+        $this->assertSame("新版內文。\n", $article->body);
+        $this->assertSame('新版標題', $article->title);
+        $this->assertSame(self::blobSha($content), $article->source_blob_sha);
+        $this->assertSame($article->contentHash(), $article->source_body_hash);
     }
 
     #[TestDox('更新草稿：內容換成新版，維持草稿')]
     public function test_update_keeps_a_draft_a_draft(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_DRAFT);
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_DRAFT);
         $this->actingAsOwner();
 
         $this->import([$this->item('the-post', $content, 'update')], $commit)->assertOk()->assertJsonPath('data.0.published', false);
 
-        $this->assertSame(Documentation::STATUS_DRAFT, (int) $documentation->refresh()->status);
-        $this->assertSame("新版內文。\n", $documentation->body);
+        $this->assertSame(Documentation::STATUS_DRAFT, (int) $article->refresh()->status);
+        $this->assertSame("新版內文。\n", $article->body);
     }
 
     #[TestDox('站上改過內文時，沒帶 overwrite_site_edits 回 409，帶了（加上清單上的 site_version）才覆蓋')]
     public function test_conflict_requires_overwrite_site_edits(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        $article->forceFill(['body' => "站上改過。\n"])->save();
         $this->actingAsOwner();
         $version = $this->listedSiteVersion('the-post');
 
@@ -138,17 +154,17 @@ class ArticleSourceImportTest extends TestCase
         $this->import([$this->item('the-post', $content, 'update', ['overwrite_site_edits' => false, 'expected_site_version' => $version])], $commit)
             ->assertConflict()
             ->assertJsonStructure(['errors' => ['items.0.overwrite_site_edits']]);
-        $this->assertSame("站上改過。\n", $documentation->refresh()->body);
+        $this->assertSame("站上改過。\n", $article->refresh()->body);
 
         $this->import([$this->item('the-post', $content, 'update', ['overwrite_site_edits' => true, 'expected_site_version' => $version])], $commit)->assertOk();
-        $this->assertSame("新版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("新版內文。\n", $article->refresh()->body);
     }
 
     #[TestDox('清單上只有 conflict 的項目附 site_version，值是站上目前標題、日期與內文的雜湊')]
     public function test_listing_carries_site_version_only_for_conflicts(): void
     {
         $new = self::article('new-post', '新文章');
-        [$documentation] = $this->changedArticle(Documentation::STATUS_PUBLISHED, extraFiles: ['new.md' => $new]);
+        [$article] = $this->changedArticle(Documentation::STATUS_PUBLISHED, extraFiles: ['new.md' => $new]);
         $this->actingAsOwner();
 
         $items = collect($this->getJson('/api/article-sources')->assertOk()->json('items'))->keyBy('key');
@@ -157,10 +173,10 @@ class ArticleSourceImportTest extends TestCase
         $this->assertSame('new', $items['new-post']['status']);
         $this->assertNull($items['new-post']['site_version']);
 
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        $article->forceFill(['body' => "站上改過。\n"])->save();
         $item = collect($this->getJson('/api/article-sources')->assertOk()->json('items'))->firstWhere('key', 'the-post');
         $this->assertSame('conflict', $item['status']);
-        $this->assertSame(ArticleSourceService::importedContentHash($documentation->refresh()), $item['site_version']);
+        $this->assertSame($article->refresh()->contentHash(), $item['site_version']);
     }
 
     /** @return iterable<string, array{string, string}> */
@@ -175,13 +191,13 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('勾了覆蓋，但列清單之後站上又改過標題、日期或內文：回 409，什麼都不寫')]
     public function test_site_edit_after_listing_blocks_overwrite(string $column, string $value): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        $article->forceFill(['body' => "站上改過。\n"])->save();
         $this->actingAsOwner();
         $version = $this->listedSiteVersion('the-post');
         // 看完清單、勾了覆蓋，送出之前站上又被改了一次
-        $documentation->forceFill([$column => $value])->save();
-        $before = $documentation->refresh()->only(['title', 'creation_date', 'body', 'status', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash']);
+        $article->forceFill([$column => $value])->save();
+        $before = $article->refresh()->only(['title', 'creation_date', 'body', 'status', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash']);
         $this->captureLogs();
 
         $response = $this->import([$this->item('the-post', $content, 'update', ['overwrite_site_edits' => true, 'expected_site_version' => $version])], $commit)
@@ -189,34 +205,34 @@ class ArticleSourceImportTest extends TestCase
             ->assertJsonPath('reason', 'conflict');
         $this->assertSame(['items.0.expected_site_version'], array_keys($response->json('errors')));
 
-        $this->assertSame($before, $documentation->refresh()->only(array_keys($before)));
+        $this->assertSame($before, $article->refresh()->only(array_keys($before)));
         $this->assertNoSecurityEvent('authz_admin');
 
         // 重新列清單拿到新的 site_version，就能覆蓋
         $this->import([$this->item('the-post', $content, 'update', ['overwrite_site_edits' => true, 'expected_site_version' => $this->listedSiteVersion('the-post')])], $commit)->assertOk();
-        $this->assertSame("新版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("新版內文。\n", $article->refresh()->body);
     }
 
     #[TestDox('列清單之後站上只改了發布狀態（覆蓋不會動到的欄位）時，照樣能覆蓋')]
     public function test_status_change_after_listing_does_not_block_overwrite(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        $article->forceFill(['body' => "站上改過。\n"])->save();
         $this->actingAsOwner();
         $version = $this->listedSiteVersion('the-post');
         $this->travel(5)->seconds();
-        $documentation->forceFill(['status' => Documentation::STATUS_DRAFT])->save();
+        $article->forceFill(['status' => Documentation::STATUS_DRAFT])->save();
 
         $this->import([$this->item('the-post', $content, 'update', ['overwrite_site_edits' => true, 'expected_site_version' => $version])], $commit)->assertOk();
-        $this->assertSame("新版內文。\n", $documentation->refresh()->body);
-        $this->assertSame(Documentation::STATUS_DRAFT, (int) $documentation->status);
+        $this->assertSame("新版內文。\n", $article->refresh()->body);
+        $this->assertSame(Documentation::STATUS_DRAFT, (int) $article->status);
     }
 
     #[TestDox('勾了覆蓋卻沒帶 expected_site_version：回 422，不打 GitHub，什麼都不寫')]
     public function test_overwrite_without_site_version_is_rejected(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        $article->forceFill(['body' => "站上改過。\n"])->save();
         $this->actingAsOwner();
         $this->captureLogs();
 
@@ -224,8 +240,8 @@ class ArticleSourceImportTest extends TestCase
             ->assertUnprocessable()
             ->assertJsonValidationErrors(['items.0.expected_site_version']);
 
-        $this->assertSame("站上改過。\n", $documentation->refresh()->body);
-        $this->assertSame(str_repeat('1', 40), $documentation->source_blob_sha);
+        $this->assertSame("站上改過。\n", $article->refresh()->body);
+        $this->assertSame(str_repeat('1', 40), $article->source_blob_sha);
         $this->assertNoSecurityEvent('authz_admin');
         Http::assertNothingSent();
     }
@@ -241,25 +257,25 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('站上只改過標題或日期時，也要帶 overwrite_site_edits 才覆蓋')]
     public function test_title_or_date_edit_requires_overwrite_site_edits(string $column, string $siteValue): void
     {
-        [$documentation] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        [$article] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
         $content = self::article('the-post', '新版標題', "新版內文。\n", ['creation_date' => '2026-10-01']);
         $commit = $this->publishSourceFiles(['post.md' => $content]);
-        $documentation->forceFill([$column => $siteValue])->save();
+        $article->forceFill([$column => $siteValue])->save();
         $this->actingAsOwner();
 
         $this->import([$this->item('the-post', $content, 'update')], $commit)
             ->assertConflict()
             ->assertJsonPath('reason', 'conflict')
             ->assertJsonStructure(['errors' => ['items.0.overwrite_site_edits']]);
-        $documentation->refresh();
-        $this->assertStringStartsWith($siteValue, (string) $documentation->{$column});
-        $this->assertSame("舊版內文。\n", $documentation->body);
+        $article->refresh();
+        $this->assertStringStartsWith($siteValue, (string) $article->{$column});
+        $this->assertSame("舊版內文。\n", $article->body);
 
         $this->import([$this->item('the-post', $content, 'update', ['overwrite_site_edits' => true, 'expected_site_version' => $this->listedSiteVersion('the-post')])], $commit)->assertOk();
-        $documentation->refresh();
-        $this->assertSame('新版標題', $documentation->title);
-        $this->assertStringStartsWith('2026-10-01', (string) $documentation->creation_date);
-        $this->assertSame("新版內文。\n", $documentation->body);
+        $article->refresh();
+        $this->assertSame('新版標題', $article->title);
+        $this->assertStringStartsWith('2026-10-01', (string) $article->creation_date);
+        $this->assertSame("新版內文。\n", $article->body);
     }
 
     /**
@@ -285,10 +301,10 @@ class ArticleSourceImportTest extends TestCase
         $this->actingAsOwner();
         $v1 = self::article('the-post', '第一版', "第一版內文。\n", $date);
         $c1 = $this->publishSourceFiles(['post.md' => $v1, 'legacy.md' => self::article('legacy', '既有文章')]);
-        $legacy = Documentation::factory()->create(['type' => $this->post->id, 'title' => '既有文章', 'body' => "站上的版本。\n", 'creation_date' => '2025-05-06']);
+        $legacy = $this->storeArticle(['title' => '既有文章', 'body' => "站上的版本。\n", 'creation_date' => '2025-05-06']);
         $this->import([
             $this->item('the-post', $v1, 'create'),
-            $this->item('legacy', self::article('legacy', '既有文章'), 'link', ['documentation_id' => $legacy->id]),
+            $this->item('legacy', self::article('legacy', '既有文章'), 'link', ['article_id' => $legacy->id]),
         ], $c1)->assertOk();
 
         $v2 = self::article('the-post', '第二版', "第二版內文。\n", $date);
@@ -307,27 +323,27 @@ class ArticleSourceImportTest extends TestCase
     {
         $content = self::article('legacy', '既有文章', "來源的版本。\n");
         $commit = $this->publishSourceFiles(['legacy.md' => $content]);
-        $documentation = Documentation::factory()->create([
-            'type' => $this->post->id, 'title' => '既有文章', 'body' => "站上的版本。\n", 'status' => Documentation::STATUS_PUBLISHED,
+        $article = $this->storeArticle([
+            'title' => '既有文章', 'body' => "站上的版本。\n", 'status' => Documentation::STATUS_PUBLISHED,
         ]);
-        $before = $documentation->refresh()->only(['title', 'body', 'status', 'type', 'url', 'note', 'creation_date']);
+        $before = $article->refresh()->only(['title', 'body', 'status', 'creation_date']);
         $user = $this->actingAsOwner();
         $this->getJson('/api/article-sources')->assertJsonPath('items.0.status', 'possible_match');
         $contentRequests = count($this->githubRequests('/contents/'));
         $this->captureLogs();
 
-        $this->import([$this->item('legacy', $content, 'link', ['documentation_id' => $documentation->id])], $commit)
+        $this->import([$this->item('legacy', $content, 'link', ['article_id' => $article->id])], $commit)
             ->assertOk()
-            ->assertJsonPath('data.0.documentation_id', $documentation->id);
+            ->assertJsonPath('data.0.article_id', $article->id);
 
-        $documentation->refresh();
-        $this->assertSame($before, $documentation->only(array_keys($before)));
-        $this->assertSame('legacy', $documentation->source_key);
-        $this->assertSame(self::blobSha($content), $documentation->source_blob_sha);
-        $this->assertSame(ArticleSourceService::importedContentHash($documentation), $documentation->source_body_hash);
+        $article->refresh();
+        $this->assertSame($before, $article->only(array_keys($before)));
+        $this->assertSame('legacy', $article->source_key);
+        $this->assertSame(self::blobSha($content), $article->source_blob_sha);
+        $this->assertSame($article->contentHash(), $article->source_body_hash);
         // 連結不用下載內容
         $this->assertCount($contentRequests, $this->githubRequests('/contents/'));
-        $this->assertImportEvent('link', $user->id, $documentation->id, 'legacy', self::blobSha($content), $commit);
+        $this->assertImportEvent('link', $user->id, $article->id, 'legacy', self::blobSha($content), $commit);
 
         $this->travel(61)->seconds();
         $this->getJson('/api/article-sources')->assertJsonPath('items.0.status', 'unchanged');
@@ -338,15 +354,15 @@ class ArticleSourceImportTest extends TestCase
     {
         $content = self::article('new-slug', '改過 slug 的文章');
         $commit = $this->publishSourceFiles(['post.md' => $content]);
-        $documentation = Documentation::factory()->create(['type' => $this->post->id, 'title' => '改過 slug 的文章', 'body' => "內文第一段。\n"]);
-        $documentation->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'old-slug', 'source_path' => 'post.md', 'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => ArticleSourceService::importedContentHash($documentation)])->save();
+        $article = $this->storeArticle(['title' => '改過 slug 的文章', 'body' => "內文第一段。\n"]);
+        $article->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'old-slug', 'source_path' => 'post.md', 'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => $article->contentHash()])->save();
         $this->actingAsOwner();
 
         $statuses = collect($this->getJson('/api/article-sources')->json('items'))->pluck('status', 'key')->all();
         $this->assertSame(['new-slug' => 'new', 'old-slug' => 'removed'], $statuses);
 
-        $this->import([$this->item('new-slug', $content, 'link', ['documentation_id' => $documentation->id])], $commit)->assertOk();
-        $this->assertSame('new-slug', $documentation->refresh()->source_key);
+        $this->import([$this->item('new-slug', $content, 'link', ['article_id' => $article->id])], $commit)->assertOk();
+        $this->assertSame('new-slug', $article->refresh()->source_key);
     }
 
     #[TestDox('連到已經連結其他來源檔案的文章回 409')]
@@ -355,14 +371,14 @@ class ArticleSourceImportTest extends TestCase
         $taken = self::article('taken', '已連結');
         $content = self::article('another', '另一篇');
         $commit = $this->publishSourceFiles(['taken.md' => $taken, 'another.md' => $content]);
-        $documentation = Documentation::factory()->create(['type' => $this->post->id]);
-        $documentation->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'taken', 'source_path' => 'taken.md', 'source_blob_sha' => self::blobSha($taken), 'source_body_hash' => ArticleSourceService::importedContentHash($documentation)])->save();
+        $article = $this->storeArticle();
+        $article->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'taken', 'source_path' => 'taken.md', 'source_blob_sha' => self::blobSha($taken), 'source_body_hash' => $article->contentHash()])->save();
         $this->actingAsOwner();
 
-        $this->import([$this->item('another', $content, 'link', ['documentation_id' => $documentation->id])], $commit)
+        $this->import([$this->item('another', $content, 'link', ['article_id' => $article->id])], $commit)
             ->assertConflict()
-            ->assertJsonStructure(['errors' => ['items.0.documentation_id']]);
-        $this->assertSame('taken', $documentation->refresh()->source_key);
+            ->assertJsonStructure(['errors' => ['items.0.article_id']]);
+        $this->assertSame('taken', $article->refresh()->source_key);
     }
 
     #[TestDox('連到不存在或已刪除的文章回 422')]
@@ -370,17 +386,18 @@ class ArticleSourceImportTest extends TestCase
     {
         $content = self::article('legacy', '既有文章');
         $commit = $this->publishSourceFiles(['legacy.md' => $content]);
-        $deleted = Documentation::factory()->create(['type' => $this->post->id]);
-        $deleted->delete();
+        $deleted = $this->storeArticle();
+        $deleted->row->delete();
         $this->actingAsOwner();
 
         foreach ([$deleted->id, $deleted->id + 1000] as $id) {
-            $this->import([$this->item('legacy', $content, 'link', ['documentation_id' => $id])], $commit)
+            $this->import([$this->item('legacy', $content, 'link', ['article_id' => $id])], $commit)
                 ->assertUnprocessable()
-                ->assertJsonValidationErrors(['items.0.documentation_id']);
+                ->assertJsonValidationErrors(['items.0.article_id']);
         }
-        $this->assertNull(Documentation::withTrashed()->find($deleted->id)->source_key);
-        $this->assertTrue(Documentation::withTrashed()->find($deleted->id)->trashed());
+        $deleted->refresh();
+        $this->assertNull($deleted->source_key);
+        $this->assertTrue($deleted->row->trashed());
     }
 
     #[TestDox('站上已刪除的文章不能再匯入，也不會復活')]
@@ -388,21 +405,21 @@ class ArticleSourceImportTest extends TestCase
     {
         $content = self::article('gone', '刪掉的文章', "新版。\n");
         $commit = $this->publishSourceFiles(['gone.md' => $content]);
-        $deleted = Documentation::factory()->create(['type' => $this->post->id, 'body' => "舊版。\n"]);
-        $deleted->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'gone', 'source_path' => 'gone.md', 'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => ArticleSourceService::importedContentHash($deleted)])->save();
-        $deleted->delete();
+        $deleted = $this->storeArticle(['body' => "舊版。\n"]);
+        $deleted->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'gone', 'source_path' => 'gone.md', 'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => $deleted->contentHash()])->save();
+        $deleted->row->delete();
         $this->actingAsOwner();
         $this->getJson('/api/article-sources')->assertJsonPath('items.0.status', 'site_deleted');
 
         foreach (['create', 'update', 'link'] as $action) {
-            $extra = $action === 'link' ? ['documentation_id' => $deleted->id] : [];
+            $extra = $action === 'link' ? ['article_id' => $deleted->id] : [];
             $this->import([$this->item('gone', $content, $action, $extra)], $commit)->assertConflict();
         }
 
-        $this->assertSame(1, Documentation::withTrashed()->count());
-        $row = Documentation::withTrashed()->findOrFail($deleted->id);
-        $this->assertTrue($row->trashed());
-        $this->assertSame("舊版。\n", $row->body);
+        $this->assertSame(1, $this->articleCount());
+        $deleted->refresh();
+        $this->assertTrue($deleted->row->trashed());
+        $this->assertSame("舊版。\n", $deleted->body);
     }
 
     #[TestDox('expected_blob_sha 跟這個版本的檔案不同時回 409，什麼都不寫')]
@@ -420,7 +437,7 @@ class ArticleSourceImportTest extends TestCase
             ->assertConflict()
             ->assertJsonPath('reason', 'stale');
 
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, $this->articleCount());
     }
 
     #[TestDox('用舊 commit 匯入時拿的是那個版本的內容')]
@@ -431,104 +448,104 @@ class ArticleSourceImportTest extends TestCase
         $this->publishSourceFiles(['first.md' => self::article('first-post', '新標題', "新內文。\n")]);
         $this->actingAsOwner();
 
-        $id = $this->import([$this->item('first-post', $old, 'create')], $oldCommit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('first-post', $old, 'create')], $oldCommit)->assertOk()->json('data.0.article_id');
 
-        $this->assertSame('舊標題', Documentation::findOrFail($id)->title);
+        $this->assertSame('舊標題', Implementation::findOrFail($id)->title);
         $this->assertNotEmpty(array_filter($this->githubRequests('/contents/'), fn (Request $request) => str_contains($request->url(), 'ref='.$oldCommit)));
     }
 
     #[TestDox('用比站上已匯入的版本還舊的 commit 更新時回 409，不把文章倒回舊內容')]
     public function test_update_from_a_commit_older_than_the_imported_one_is_rejected(): void
     {
-        [$documentation, $v2, $c2, $v3, $c3] = $this->importedFromNewerCommit();
+        [$article, $v2, $c2, $v3, $c3] = $this->importedFromNewerCommit();
 
         $this->import([$this->item('the-post', $v2, 'update')], $c2)
             ->assertConflict()
             ->assertJsonPath('reason', 'conflict')
             ->assertJsonStructure(['errors' => ['items.0.action']]);
 
-        $documentation->refresh();
-        $this->assertSame("第三版內文。\n", $documentation->body);
-        $this->assertSame('第三版', $documentation->title);
-        $this->assertSame(self::blobSha($v3), $documentation->source_blob_sha);
-        $this->assertSame($c3, $documentation->source_commit_sha);
+        $article->refresh();
+        $this->assertSame("第三版內文。\n", $article->body);
+        $this->assertSame('第三版', $article->title);
+        $this->assertSame(self::blobSha($v3), $article->source_blob_sha);
+        $this->assertSame($c3, $article->source_commit_sha);
     }
 
     #[TestDox('站上改過內文時，帶 overwrite_site_edits 也不能用較舊的 commit 覆蓋')]
     public function test_older_commit_is_rejected_even_when_overwriting_site_edits(): void
     {
-        [$documentation, $v2, $c2] = $this->importedFromNewerCommit();
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        [$article, $v2, $c2] = $this->importedFromNewerCommit();
+        $article->forceFill(['body' => "站上改過。\n"])->save();
 
-        $version = ArticleSourceService::importedContentHash($documentation->refresh());
+        $version = $article->refresh()->contentHash();
 
         $this->import([$this->item('the-post', $v2, 'update', ['overwrite_site_edits' => true, 'expected_site_version' => $version])], $c2)
             ->assertConflict()
             ->assertJsonStructure(['errors' => ['items.0.action']]);
 
-        $this->assertSame("站上改過。\n", $documentation->refresh()->body);
+        $this->assertSame("站上改過。\n", $article->refresh()->body);
     }
 
-    #[TestDox('比站上已匯入的版本新的 commit 照常更新；新增時不用比對版本')]
+    #[TestDox('比站上已匯入的版本新的 commit 照常更新')]
     public function test_update_from_a_commit_newer_than_the_imported_one_succeeds(): void
     {
-        [$documentation, , , , $c3] = $this->importedFromNewerCommit();
+        [$article, , , , $c3] = $this->importedFromNewerCommit();
         $v4 = self::article('the-post', '第四版', "第四版內文。\n");
         $c4 = $this->publishSourceFiles(['post.md' => $v4]);
 
         $this->import([$this->item('the-post', $v4, 'update')], $c4)->assertOk();
 
-        $this->assertSame("第四版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($c4, $documentation->source_commit_sha);
+        $this->assertSame("第四版內文。\n", $article->refresh()->body);
+        $this->assertSame($c4, $article->source_commit_sha);
         $this->assertCount(1, $this->githubRequests("/compare/{$c3}...{$c4}"));
-        // 第一次新增（importedFromNewerCommit 裡）沒有站上的版本可比，不打 Compare API
+        // 連同 importedFromNewerCommit 裡更新到第三版的那一次
         $this->assertCount(2, $this->githubRequests('/compare/'));
     }
 
     #[TestDox('歷史被改寫（兩個 commit 互不包含）時回 409，帶站上記的 commit 確認後才更新')]
     public function test_diverged_history_requires_confirmation(): void
     {
-        [$documentation, $v2, $c2, , $c3] = $this->importedFromNewerCommit();
+        [$article, $v2, $c2, , $c3] = $this->importedFromNewerCommit();
         $this->overrideGitHub(fn (Request $request) => str_contains($request->url(), '/compare/')
             ? Http::response(['status' => 'diverged', 'ahead_by' => 1, 'behind_by' => 1])
             : null);
         $this->captureLogs();
 
         $this->assertUnverified($this->import([$this->item('the-post', $v2, 'update')], $c2), [0 => $c3]);
-        $this->assertSame("第三版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($c3, $documentation->source_commit_sha);
-        $this->assertUnverifiedLogged([['documentation_id' => $documentation->id, 'relation' => 'diverged']]);
+        $this->assertSame("第三版內文。\n", $article->refresh()->body);
+        $this->assertSame($c3, $article->source_commit_sha);
+        $this->assertUnverifiedLogged([[$this->idKey() => $article->id, 'relation' => 'diverged']]);
         $this->assertNoSecurityEvent('authz_admin');
 
         $this->import([$this->item('the-post', $v2, 'update', ['confirm_unverified_base' => $c3])], $c2)->assertOk();
-        $this->assertSame("第二版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($c2, $documentation->source_commit_sha);
+        $this->assertSame("第二版內文。\n", $article->refresh()->body);
+        $this->assertSame($c2, $article->source_commit_sha);
     }
 
     #[TestDox('站上記的 commit GitHub 已經查不到時回 409，帶那個 commit 確認後才更新')]
     public function test_imported_commit_unknown_to_github_requires_confirmation(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
         $gone = str_repeat('2', 40);
-        $documentation->forceFill(['source_commit_sha' => $gone])->save();
+        $article->forceFill(['source_commit_sha' => $gone])->save();
         $this->actingAsOwner();
         $this->captureLogs();
 
         $this->assertUnverified($this->import([$this->item('the-post', $content, 'update')], $commit), [0 => $gone]);
-        $this->assertSame("舊版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("舊版內文。\n", $article->refresh()->body);
         $this->assertCount(1, $this->githubRequests('/compare/'.$gone.'...'.$commit));
-        $this->assertUnverifiedLogged([['documentation_id' => $documentation->id, 'relation' => 'unknown']]);
+        $this->assertUnverifiedLogged([[$this->idKey() => $article->id, 'relation' => 'unknown']]);
 
         $this->import([$this->item('the-post', $content, 'update', ['confirm_unverified_base' => $gone])], $commit)->assertOk();
-        $this->assertSame("新版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($commit, $documentation->source_commit_sha);
+        $this->assertSame("新版內文。\n", $article->refresh()->body);
+        $this->assertSame($commit, $article->source_commit_sha);
     }
 
     #[TestDox('站上記的 commit 不是 SHA 格式時不組進 GitHub 網址，回 409 且不能確認')]
     public function test_malformed_imported_commit_is_not_sent_to_github(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
-        $documentation->forceFill(['source_commit_sha' => '../../main'])->save();
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        $article->forceFill(['source_commit_sha' => '../../main'])->save();
         $this->actingAsOwner();
         $this->captureLogs();
 
@@ -538,24 +555,24 @@ class ArticleSourceImportTest extends TestCase
         $this->assertSame(['items.0.action'], array_keys($response->json('errors')));
         // 帶不回來的值不列給用戶端
         $response->assertJsonMissingPath('unverified_commits');
-        $this->assertUnverifiedLogged([['documentation_id' => $documentation->id, 'relation' => 'unknown']]);
+        $this->assertUnverifiedLogged([[$this->idKey() => $article->id, 'relation' => 'unknown']]);
         // 任何 SHA 格式的確認都對不上
         $this->import([$this->item('the-post', $content, 'update', ['confirm_unverified_base' => str_repeat('2', 40)])], $commit)
             ->assertConflict()
             ->assertJsonStructure(['errors' => ['items.0.action']]);
 
-        $this->assertSame("舊版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("舊版內文。\n", $article->refresh()->body);
         // 欄位是 char(40)，PostgreSQL 讀回來會補空白
-        $this->assertSame('../../main', rtrim($documentation->source_commit_sha));
+        $this->assertSame('../../main', rtrim($article->source_commit_sha));
         $this->assertSame([], $this->githubRequests('/compare/'));
     }
 
     #[TestDox('確認的 commit 跟站上記的不同時回 409，附上站上目前記的 commit')]
     public function test_confirmation_for_another_commit_is_rejected(): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
         $gone = str_repeat('2', 40);
-        $documentation->forceFill(['source_commit_sha' => $gone])->save();
+        $article->forceFill(['source_commit_sha' => $gone])->save();
         $this->actingAsOwner();
 
         // 別的 commit、這次的 commit、只差最後一個字元的 commit
@@ -564,14 +581,14 @@ class ArticleSourceImportTest extends TestCase
             $this->assertStringContainsString('不是確認時的那一個', $response->json('errors')['items.0.confirm_unverified_base'][0]);
         }
 
-        $this->assertSame("舊版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($gone, $documentation->source_commit_sha);
+        $this->assertSame("舊版內文。\n", $article->refresh()->body);
+        $this->assertSame($gone, $article->source_commit_sha);
     }
 
     #[TestDox('站上已經匯入較新的版本時，帶了確認也回 409')]
     public function test_confirmation_does_not_allow_an_older_commit(): void
     {
-        [$documentation, $v2, $c2, , $c3] = $this->importedFromNewerCommit();
+        [$article, $v2, $c2, , $c3] = $this->importedFromNewerCommit();
         $this->captureLogs();
 
         $response = $this->import([$this->item('the-post', $v2, 'update', ['confirm_unverified_base' => $c3])], $c2)
@@ -580,8 +597,8 @@ class ArticleSourceImportTest extends TestCase
         $this->assertSame(['items.0.action'], array_keys($response->json('errors')));
         $response->assertJsonMissingPath('unverified_commits');
 
-        $this->assertSame("第三版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($c3, $documentation->source_commit_sha);
+        $this->assertSame("第三版內文。\n", $article->refresh()->body);
+        $this->assertSame($c3, $article->source_commit_sha);
         // 判斷得出先後（behind），不算判斷不出來，不記那一行
         $this->assertSame([], $this->unverifiedLogs());
     }
@@ -589,21 +606,18 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('確認之後、寫入之前那一篇被匯入了別的版本：回 409，不寫入')]
     public function test_import_landing_after_confirmation_is_a_conflict(): void
     {
-        [$documentation, $v2, $c2, , $c3] = $this->importedFromNewerCommit();
+        [$article, $v2, $c2, , $c3] = $this->importedFromNewerCommit();
         $v5 = self::article('the-post', '第五版', "第五版內文。\n");
         $c5 = $this->publishSourceFiles(['post.md' => $v5]);
         $downloads = 0;
-        $this->overrideGitHub(function (Request $request) use ($documentation, $c2, $c5, $v5, &$downloads) {
+        $this->overrideGitHub(function (Request $request) use ($article, $c2, $c5, $v5, &$downloads) {
             if (str_contains($request->url(), '/compare/')) {
                 return Http::response(['status' => 'diverged', 'ahead_by' => 1, 'behind_by' => 1]);
             }
             // 比對（c3...c2）之後、下載要寫入的內容時，另一個請求先把 c5 寫進去
             if (str_contains($request->url(), '/contents/') && str_contains($request->url(), 'ref='.$c2) && ++$downloads === 2) {
-                $fifth = ['title' => '第五版', 'body' => "第五版內文。\n"];
-                Documentation::whereKey($documentation->id)->update($fifth + [
-                    'source_blob_sha' => self::blobSha($v5), 'source_commit_sha' => $c5,
-                    'source_body_hash' => ArticleSourceService::importedContentHash((clone $documentation)->forceFill($fifth)),
-                ]);
+                $article->forceFill(['title' => '第五版', 'body' => "第五版內文。\n"])
+                    ->importedFrom($this->sourceRepo, 'the-post', 'post.md', self::blobSha($v5), $c5);
             }
 
             return null;
@@ -615,8 +629,8 @@ class ArticleSourceImportTest extends TestCase
         $response->assertJsonMissingPath('unverified_commits');
 
         $this->assertSame(2, $downloads);
-        $this->assertSame("第五版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($c5, $documentation->source_commit_sha);
+        $this->assertSame("第五版內文。\n", $article->refresh()->body);
+        $this->assertSame($c5, $article->source_commit_sha);
     }
 
     #[TestDox('同一批裡只有判斷不出先後的那一項要確認，unverified_commits 標出它的索引')]
@@ -626,11 +640,11 @@ class ArticleSourceImportTest extends TestCase
         $other = self::article('other-post', '另一篇新版', "另一篇新版內文。\n");
         $commit = $this->publishSourceFiles(['post.md' => $knownContent, 'other.md' => $other]);
         $gone = str_repeat('2', 40);
-        $unknown = Documentation::factory()->create(['type' => $this->post->id, 'title' => '另一篇', 'body' => "另一篇舊版。\n"]);
+        $unknown = $this->storeArticle(['title' => '另一篇', 'body' => "另一篇舊版。\n"]);
         $unknown->forceFill([
             'source_repo' => $this->sourceRepo, 'source_key' => 'other-post', 'source_path' => 'other.md',
             'source_blob_sha' => str_repeat('1', 40), 'source_commit_sha' => $gone,
-            'source_body_hash' => ArticleSourceService::importedContentHash($unknown),
+            'source_body_hash' => $unknown->contentHash(),
         ])->save();
         $this->actingAsOwner();
         $items = [$this->item('the-post', $knownContent, 'update'), $this->item('other-post', $other, 'update')];
@@ -648,13 +662,13 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('判斷得出這次比較新時，帶不帶確認都照常更新')]
     public function test_confirmation_is_ignored_when_the_order_is_known(): void
     {
-        [$documentation, , , , $c3] = $this->importedFromNewerCommit();
+        [$article, , , , $c3] = $this->importedFromNewerCommit();
         $v4 = self::article('the-post', '第四版', "第四版內文。\n");
         $c4 = $this->publishSourceFiles(['post.md' => $v4]);
 
         $this->import([$this->item('the-post', $v4, 'update', ['confirm_unverified_base' => str_repeat('3', 40)])], $c4)->assertOk();
 
-        $this->assertSame("第四版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("第四版內文。\n", $article->refresh()->body);
         $this->assertCount(1, $this->githubRequests("/compare/{$c3}...{$c4}"));
     }
 
@@ -676,15 +690,15 @@ class ArticleSourceImportTest extends TestCase
         $created = self::article('first-post', '第一篇文章');
         $linked = self::article('legacy', '既有文章');
         $commit = $this->publishSourceFiles(['first.md' => $created, 'legacy.md' => $linked]);
-        $legacy = Documentation::factory()->create(['type' => $this->post->id, 'title' => '既有文章']);
+        $legacy = $this->storeArticle(['title' => '既有文章']);
         $this->actingAsOwner();
 
         $this->import([
             $this->item('first-post', $created, 'create', ['confirm_unverified_base' => $empty]),
-            $this->item('legacy', $linked, 'link', ['documentation_id' => $legacy->id, 'confirm_unverified_base' => $empty]),
+            $this->item('legacy', $linked, 'link', ['article_id' => $legacy->id, 'confirm_unverified_base' => $empty]),
         ], $commit)->assertOk();
 
-        $this->assertSame(1, Documentation::where('source_key', 'first-post')->count());
+        $this->assertSame(1, ArticleContent::where('source_key', 'first-post')->count());
         $this->assertSame('legacy', $legacy->refresh()->source_key);
     }
 
@@ -702,11 +716,11 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('判斷不出先後時，空的 confirm_unverified_base 等於沒確認')]
     public function test_empty_confirmation_counts_as_not_confirmed(string $relation, ?string $empty): void
     {
-        [$documentation, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
-        $imported = $documentation->source_commit_sha;
+        [$article, $content, $commit] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        $imported = $article->source_commit_sha;
         if ($relation === 'unknown') {
             $imported = str_repeat('2', 40);
-            $documentation->forceFill(['source_commit_sha' => $imported])->save();
+            $article->forceFill(['source_commit_sha' => $imported])->save();
         } else {
             $this->overrideGitHub(fn (Request $request) => str_contains($request->url(), '/compare/')
                 ? Http::response(['status' => 'diverged', 'ahead_by' => 1, 'behind_by' => 1])
@@ -720,7 +734,7 @@ class ArticleSourceImportTest extends TestCase
         $message = $response->json('errors')['items.0.confirm_unverified_base'][0];
         $this->assertStringContainsString('請帶上 confirm_unverified_base', $message);
         $this->assertStringNotContainsString('不是確認時的那一個', $message);
-        $this->assertSame("舊版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("舊版內文。\n", $article->refresh()->body);
     }
 
     /** @return iterable<string, array{Closure(): mixed, int, string}> */
@@ -738,20 +752,20 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('比對版本時 GitHub 出錯：回錯誤，什麼都不寫')]
     public function test_compare_failure_writes_nothing(Closure $failure, int $status, string $reason): void
     {
-        [$documentation, $v2, $c2] = $this->importedFromNewerCommit();
+        [$article, $v2, $c2] = $this->importedFromNewerCommit();
         $this->overrideGitHub(fn (Request $request) => str_contains($request->url(), '/compare/') ? $failure() : null);
 
         $this->import([$this->item('the-post', $v2, 'update')], $c2)
             ->assertStatus($status)
             ->assertJsonPath('reason', $reason);
 
-        $this->assertSame("第三版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("第三版內文。\n", $article->refresh()->body);
     }
 
     #[TestDox('比對完、寫入前，那一篇被另一個請求匯入了別的版本：回 409，不寫入')]
     public function test_import_landing_after_the_compare_is_a_conflict(): void
     {
-        [$documentation, , , , $c3] = $this->importedFromNewerCommit();
+        [$article, , , , $c3] = $this->importedFromNewerCommit();
         $v4 = self::article('the-post', '第四版', "第四版內文。\n");
         $c4 = $this->publishSourceFiles(['post.md' => $v4]);
         $v5 = self::article('the-post', '第五版', "第五版內文。\n");
@@ -759,13 +773,10 @@ class ArticleSourceImportTest extends TestCase
         // 用 c4 的清單匯入；比對 c3...c4 之後、下載要寫入的內容時，另一個請求先把 c5 寫進去了。
         // c4 的檔案會下載兩次：第一次是列出檔案時的解析摘要（在比對之前），第二次才是比對之後下載要寫入的內容
         $downloads = 0;
-        $this->overrideGitHub(function (Request $request) use ($documentation, $c4, $c5, $v5, &$downloads) {
+        $this->overrideGitHub(function (Request $request) use ($article, $c4, $c5, $v5, &$downloads) {
             if (str_contains($request->url(), '/contents/') && str_contains($request->url(), 'ref='.$c4) && ++$downloads === 2) {
-                $fifth = ['title' => '第五版', 'body' => "第五版內文。\n"];
-                Documentation::whereKey($documentation->id)->update($fifth + [
-                    'source_blob_sha' => self::blobSha($v5), 'source_commit_sha' => $c5,
-                    'source_body_hash' => ArticleSourceService::importedContentHash((clone $documentation)->forceFill($fifth)),
-                ]);
+                $article->forceFill(['title' => '第五版', 'body' => "第五版內文。\n"])
+                    ->importedFrom($this->sourceRepo, 'the-post', 'post.md', self::blobSha($v5), $c5);
             }
 
             return null;
@@ -779,8 +790,8 @@ class ArticleSourceImportTest extends TestCase
         $this->assertCount(1, $this->githubRequests("/compare/{$c3}...{$c4}"));
         // 擋下來的是「比對過的版本已經不是站上的版本」，不是另外拿 c5 去比
         $this->assertCount(0, $this->githubRequests("/compare/{$c5}"));
-        $this->assertSame("第五版內文。\n", $documentation->refresh()->body);
-        $this->assertSame($c5, $documentation->source_commit_sha);
+        $this->assertSame("第五版內文。\n", $article->refresh()->body);
+        $this->assertSame($c5, $article->source_commit_sha);
     }
 
     #[TestDox('GitHub 找不到 commit_sha 時回 409')]
@@ -812,25 +823,25 @@ class ArticleSourceImportTest extends TestCase
     {
         $content = self::article('the-post', '標題');
         $commit = $this->publishSourceFiles(['post.md' => $content]);
-        $other = Documentation::factory()->create(['type' => $this->post->id]);
+        $other = $this->storeArticle();
         if ($status !== 'new') {
-            $documentation = Documentation::factory()->create(['type' => $this->post->id, 'body' => "內文第一段。\n"]);
-            $documentation->forceFill([
+            $article = $this->storeArticle(['body' => "內文第一段。\n"]);
+            $article->forceFill([
                 'source_repo' => $this->sourceRepo, 'source_key' => 'the-post', 'source_path' => 'post.md',
                 'source_blob_sha' => $status === 'unchanged' ? self::blobSha($content) : str_repeat('1', 40),
-                'source_body_hash' => ArticleSourceService::importedContentHash($documentation),
+                'source_body_hash' => $article->contentHash(),
             ])->save();
         }
         $this->actingAsOwner();
-        $count = Documentation::count();
+        $count = $this->articleCount();
 
-        $extra = $action === 'link' ? ['documentation_id' => $other->id] : [];
+        $extra = $action === 'link' ? ['article_id' => $other->id] : [];
         $this->import([$this->item('the-post', $content, $action, $extra)], $commit)
             ->assertConflict()
             ->assertJsonPath('reason', 'conflict')
             ->assertJsonStructure(['errors' => ['items.0.action']]);
 
-        $this->assertSame($count, Documentation::count());
+        $this->assertSame($count, $this->articleCount());
         $this->assertNull($other->refresh()->source_key);
     }
 
@@ -838,8 +849,8 @@ class ArticleSourceImportTest extends TestCase
     public function test_one_bad_item_rolls_back_the_whole_batch(): void
     {
         $good = self::article('good', '可以匯入');
-        [$documentation, $changed] = $this->changedArticle(Documentation::STATUS_PUBLISHED, extraFiles: ['good.md' => $good]);
-        $documentation->forceFill(['body' => "站上改過。\n"])->save();
+        [$article, $changed] = $this->changedArticle(Documentation::STATUS_PUBLISHED, extraFiles: ['good.md' => $good]);
+        $article->forceFill(['body' => "站上改過。\n"])->save();
         $commit = $this->headCommit;
         $this->actingAsOwner();
         $this->captureLogs();
@@ -849,20 +860,20 @@ class ArticleSourceImportTest extends TestCase
             $this->item('the-post', $changed, 'update'),
         ], $commit)->assertConflict();
 
-        $this->assertSame(1, Documentation::count());
+        $this->assertSame(1, $this->articleCount());
         $this->assertNoSecurityEvent('authz_admin');
-        $this->assertSame("站上改過。\n", $documentation->refresh()->body);
+        $this->assertSame("站上改過。\n", $article->refresh()->body);
     }
 
-    #[TestDox('寫到一半失敗（第二項找不到 post 分類）時，第一項已寫的更新會整批回滾，也不留稽核紀錄')]
+    #[TestDox('寫到一半失敗（第二項找不到 work 分類）時，第一項已寫的更新會整批回滾，也不留稽核紀錄')]
     public function test_failure_on_a_later_write_rolls_back_the_earlier_write(): void
     {
         $newPost = self::article('new-post', '新文章');
-        [$documentation, $changed] = $this->changedArticle(Documentation::STATUS_PUBLISHED, extraFiles: ['new.md' => $newPost]);
+        [$article, $changed] = $this->changedArticle(Documentation::STATUS_PUBLISHED, extraFiles: ['new.md' => $newPost]);
         $commit = $this->headCommit;
-        // 軟刪除 post 分類：所有事前檢查都會過，要到第二項 create 查分類時才失敗，那時第一項 update 已經寫進資料庫
-        $this->post->delete();
-        $before = $documentation->refresh()->only(['title', 'body', 'status', 'source_key', 'source_path', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash']);
+        // 軟刪除 work 分類：所有事前檢查都會過，要到第二項 create 查分類時才失敗，那時第一項 update 已經寫進資料庫
+        $this->work->delete();
+        $before = $article->refresh()->only(['title', 'body', 'status', 'source_key', 'source_path', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash']);
         $this->actingAsOwner();
         $this->captureLogs();
 
@@ -873,10 +884,10 @@ class ArticleSourceImportTest extends TestCase
             ->assertStatus(503)
             ->assertJsonPath('reason', 'post_scope_missing');
 
-        $this->assertSame($before, $documentation->refresh()->only(array_keys($before)));
-        $this->assertSame("舊版內文。\n", $documentation->body);
-        $this->assertSame(str_repeat('1', 40), $documentation->source_blob_sha);
-        $this->assertSame(1, Documentation::withTrashed()->count());
+        $this->assertSame($before, $article->refresh()->only(array_keys($before)));
+        $this->assertSame("舊版內文。\n", $article->body);
+        $this->assertSame(str_repeat('1', 40), $article->source_blob_sha);
+        $this->assertSame(1, $this->articleCount());
         // 第一項 update 在 transaction 裡觸發的稽核紀錄，跟著回滾，不會寫出去
         $this->assertNoSecurityEvent('authz_admin');
     }
@@ -968,6 +979,25 @@ class ArticleSourceImportTest extends TestCase
         $this->assertNull($article->refresh()->source_key);
     }
 
+    #[TestDox('要連結的文章在找到之後、鎖住之前被刪除：回 422，什麼都不寫')]
+    public function test_link_target_deleted_before_the_lock_is_rejected(): void
+    {
+        $content = self::article('legacy', '來源標題');
+        $commit = $this->publishSourceFiles(['legacy.md' => $content]);
+        $article = $this->storeArticle();
+        $this->actingAsOwner();
+        // 標題跟來源不同，清單不會讀到這一篇，第一次被讀進來就是找連結對象的那一次
+        $article->row::retrieved(function ($row) use ($article) {
+            DB::table($row->getTable())->where('id', $article->id)->update(['deleted_at' => now()]);
+        });
+
+        $this->import([$this->item('legacy', $content, 'link', ['article_id' => $article->id])], $commit)
+            ->assertUnprocessable()->assertJsonValidationErrors(['items.0.article_id']);
+
+        $table = $this->storesDocuments ? 'documentations' : 'article_contents';
+        $this->assertSame(0, DB::table($table)->whereNotNull('source_key')->count());
+    }
+
     #[TestDox('用 article_id 連到已經有其他來源的文章時回 409，錯誤報在 article_id')]
     public function test_link_by_article_id_to_a_linked_article_is_a_conflict(): void
     {
@@ -980,7 +1010,7 @@ class ArticleSourceImportTest extends TestCase
         $response = $this->import([$this->item('another', $another, 'link', ['article_id' => $id])], $commit)->assertConflict();
 
         $this->assertSame(['items.0.article_id'], array_keys($response->json('errors')));
-        $this->assertSame('present', Documentation::findOrFail($id)->source_key);
+        $this->assertSame('present', Implementation::findOrFail($id)->articleContent->source_key);
     }
 
     #[TestDox('站上已刪除、來源檔案也不在了的文章，清單上不會出現')]
@@ -988,9 +1018,9 @@ class ArticleSourceImportTest extends TestCase
     {
         $other = self::article('other', '還在的文章');
         $this->publishSourceFiles(['other.md' => $other]);
-        $deleted = Documentation::factory()->create(['type' => $this->post->id]);
-        $deleted->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'gone', 'source_path' => 'gone.md', 'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => ArticleSourceService::importedContentHash($deleted)])->save();
-        $deleted->delete();
+        $deleted = $this->storeArticle();
+        $deleted->forceFill(['source_repo' => $this->sourceRepo, 'source_key' => 'gone', 'source_path' => 'gone.md', 'source_blob_sha' => str_repeat('1', 40), 'source_body_hash' => $deleted->contentHash()])->save();
+        $deleted->row->delete();
         $this->actingAsOwner();
 
         $items = $this->getJson('/api/article-sources')->assertOk()->json('items');
@@ -1001,7 +1031,7 @@ class ArticleSourceImportTest extends TestCase
     #[TestDox('已連結的檔案改成不能匯入（沒有 slug）時，列成 invalid，不重複列成 removed，也不能匯入')]
     public function test_linked_file_that_becomes_invalid_is_listed_once_as_invalid(): void
     {
-        [$documentation] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
+        [$article] = $this->changedArticle(Documentation::STATUS_PUBLISHED);
         $broken = self::article(null, '沒有 slug');
         $commit = $this->publishSourceFiles(['post.md' => $broken]);
         $this->actingAsOwner();
@@ -1011,9 +1041,9 @@ class ArticleSourceImportTest extends TestCase
         $this->assertCount(1, $items);
         $this->assertSame('invalid', $items[0]['status']);
         $this->assertSame('post.md', $items[0]['path']);
-        $this->assertSame($documentation->id, $items[0]['documentation_id']);
+        $this->assertSame($article->id, $items[0]['article_id']);
         $this->import([$this->item('the-post', $broken, 'update')], $commit)->assertConflict()->assertJsonPath('reason', 'stale');
-        $this->assertSame("舊版內文。\n", $documentation->refresh()->body);
+        $this->assertSame("舊版內文。\n", $article->refresh()->body);
     }
 
     #[TestDox('slug 重複的檔案不能匯入')]
@@ -1024,13 +1054,13 @@ class ArticleSourceImportTest extends TestCase
         $this->actingAsOwner();
 
         $this->import([$this->item('same', $a, 'create')], $commit)->assertConflict()->assertJsonPath('reason', 'stale');
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, $this->articleCount());
     }
 
-    #[TestDox('找不到 post 分類時回 503，不寫入')]
-    public function test_missing_post_scope_returns_503(): void
+    #[TestDox('找不到 work 分類時回 503，不寫入')]
+    public function test_missing_article_scope_returns_503(): void
     {
-        $this->post->forceDelete();
+        $this->work->forceDelete();
         $content = self::article('first-post', '第一篇文章');
         $commit = $this->publishSourceFiles(['first.md' => $content]);
         $this->actingAsOwner();
@@ -1038,7 +1068,7 @@ class ArticleSourceImportTest extends TestCase
         $this->import([$this->item('first-post', $content, 'create')], $commit)
             ->assertStatus(503)
             ->assertJsonPath('reason', 'post_scope_missing');
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, $this->articleCount());
     }
 
     /** @return iterable<string, array{array<string, mixed>, string}> */
@@ -1131,7 +1161,28 @@ class ArticleSourceImportTest extends TestCase
         $this->import([$this->item('first-post', $content, 'create')], $commit)->assertUnauthorized();
 
         Http::assertNothingSent();
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, $this->articleCount());
+    }
+
+    #[TestDox('授權規則不放行時，列清單與匯入都回 403，不打 GitHub，什麼都不寫')]
+    public function test_listing_and_import_ask_the_policy(): void
+    {
+        $content = self::article('first-post', '第一篇文章');
+        $commit = $this->publishSourceFiles(['first.md' => $content]);
+        $this->actingAsOwner();
+        $asked = [];
+        Gate::before(function ($user, string $ability, array $arguments) use (&$asked) {
+            $asked[] = [$ability, ...$arguments];
+
+            return false;
+        });
+
+        $this->getJson('/api/article-sources')->assertForbidden();
+        $this->import([$this->item('first-post', $content, 'create')], $commit)->assertForbidden();
+
+        $this->assertSame([['import', Implementation::class], ['import', Implementation::class]], $asked);
+        Http::assertNothingSent();
+        $this->assertSame(0, $this->articleCount());
     }
 
     #[TestDox('匯入後的文章，公開 API 與編輯用的回應都不含來源欄位')]
@@ -1141,15 +1192,15 @@ class ArticleSourceImportTest extends TestCase
         $commit = $this->publishSourceFiles(['private-dir/first.md' => $content]);
         $this->actingAsOwner();
         $import = $this->import([$this->item('first-post', $content, 'create')], $commit)->assertOk();
-        $id = $import->json('data.0.documentation_id');
+        $id = $import->json('data.0.article_id');
         $this->assertNoSourceColumns($import);
-        Documentation::findOrFail($id)->update(['status' => Documentation::STATUS_PUBLISHED]);
+        Implementation::findOrFail($id)->update(['is_visible' => true]);
 
-        foreach (["/api/documentations/{$id}", '/api/documentations', '/api/graph'] as $url) {
+        foreach (["/api/articles/{$id}", '/api/articles', "/api/implementations/{$id}", '/api/implementations', '/api/graph'] as $url) {
             $this->assertNoSourceColumns($this->getJson($url)->assertOk()->assertSee('imported-title-marker'));
         }
         auth()->guard('web')->logout();
-        foreach (["/api/documentations/{$id}", '/api/documentations', '/api/graph'] as $url) {
+        foreach (["/api/articles/{$id}", '/api/articles', "/api/implementations/{$id}", '/api/implementations', '/api/graph'] as $url) {
             $this->assertNoSourceColumns($this->getJson($url)->assertOk()->assertSee('imported-title-marker'));
         }
     }
@@ -1171,35 +1222,36 @@ class ArticleSourceImportTest extends TestCase
      * 已連結、來源有新版的文章。站上記的 commit 是來源歷史裡較早的一個，比對先後是 `ahead`。
      *
      * @param  array<string, string>  $extraFiles
-     * @return array{0: Documentation, 1: string, 2: string}
+     * @return array{0: StoredArticle, 1: string, 2: string}
      */
     private function changedArticle(int $status, array $extraFiles = []): array
     {
         $imported = $this->publishSourceFiles(['post.md' => self::article('the-post', '舊版標題', "舊版內文。\n")]);
         $content = self::article('the-post', '新版標題', "新版內文。\n");
         $commit = $this->publishSourceFiles(['post.md' => $content] + $extraFiles);
-        $documentation = Documentation::factory()->create(['type' => $this->post->id, 'title' => '舊版標題', 'body' => "舊版內文。\n", 'status' => $status]);
-        $documentation->forceFill([
+        $article = $this->storeArticle(['title' => '舊版標題', 'body' => "舊版內文。\n", 'status' => $status]);
+        $article->forceFill([
             'source_repo' => $this->sourceRepo, 'source_key' => 'the-post', 'source_path' => 'post.md',
             'source_blob_sha' => str_repeat('1', 40), 'source_commit_sha' => $imported,
-            'source_body_hash' => ArticleSourceService::importedContentHash($documentation),
+            'source_body_hash' => $article->contentHash(),
         ])->save();
 
-        return [$documentation, $content, $commit];
+        return [$article, $content, $commit];
     }
 
     /**
-     * 第一版用 c1 新增；之後依序推了第二版（c2）、第三版（c3），站上已經用 c3 更新。
+     * 站上是第一版（c1）；之後依序推了第二版（c2）、第三版（c3），站上已經用 c3 更新。
      * 用 c2 的清單（看的時候第二版還是最新）送出更新，就是「舊畫面的匯入」。
      *
-     * @return array{0: Documentation, 1: string, 2: string, 3: string, 4: string}
+     * @return array{0: StoredArticle, 1: string, 2: string, 3: string, 4: string}
      */
     private function importedFromNewerCommit(): array
     {
         $v1 = self::article('the-post', '第一版', "第一版內文。\n");
         $c1 = $this->publishSourceFiles(['post.md' => $v1]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('the-post', $v1, 'create')], $c1)->assertOk()->json('data.0.documentation_id');
+        $article = $this->storeArticle(['title' => '第一版', 'body' => "第一版內文。\n", 'status' => Documentation::STATUS_DRAFT])
+            ->importedFrom($this->sourceRepo, 'the-post', 'post.md', self::blobSha($v1), $c1);
 
         $v2 = self::article('the-post', '第二版', "第二版內文。\n");
         $c2 = $this->publishSourceFiles(['post.md' => $v2]);
@@ -1207,10 +1259,10 @@ class ArticleSourceImportTest extends TestCase
         $c3 = $this->publishSourceFiles(['post.md' => $v3]);
         $this->import([$this->item('the-post', $v3, 'update')], $c3)->assertOk();
 
-        $documentation = Documentation::findOrFail($id);
-        $this->assertSame($c3, $documentation->source_commit_sha);
+        $article->refresh();
+        $this->assertSame($c3, $article->source_commit_sha);
 
-        return [$documentation, $v2, $c2, $v3, $c3];
+        return [$article, $v2, $c2, $v3, $c3];
     }
 
     /**
@@ -1245,7 +1297,7 @@ class ArticleSourceImportTest extends TestCase
         ));
     }
 
-    /** @param  list<array{documentation_id: int, relation: string}>  $items */
+    /** @param  list<array<string, int|string>>  $items */
     private function assertUnverifiedLogged(array $items): void
     {
         $logs = $this->unverifiedLogs();
@@ -1288,7 +1340,7 @@ class ArticleSourceImportTest extends TestCase
         return $this->postJson('/api/article-sources/import', ['commit_sha' => $commit, 'items' => $items]);
     }
 
-    private function assertImportEvent(string $action, int $userId, int $documentationId, string $key, string $blobSha, string $commit): void
+    private function assertImportEvent(string $action, int $userId, int $articleId, string $key, string $blobSha, string $commit, ?string $object = null): void
     {
         $events = array_values(array_filter(
             $this->securityEvents('authz_admin'),
@@ -1299,13 +1351,19 @@ class ArticleSourceImportTest extends TestCase
             'event' => 'authz_admin',
             'user_id' => $userId,
             'action' => $action,
-            'object' => 'documentation',
-            'object_id' => $documentationId,
+            'object' => $object ?? ($this->storesDocuments ? 'documentation' : 'implementation'),
+            'object_id' => $articleId,
             'source_key' => $key,
             'blob_sha' => $blobSha,
             'commit_sha' => $commit,
         ], $events[0]->context);
         $this->assertSame('warning', $events[0]->level);
+    }
+
+    /** log 裡記文章編號的欄位 */
+    private function idKey(): string
+    {
+        return $this->storesDocuments ? 'documentation_id' : 'implementation_id';
     }
 
     private function assertNoSourceColumns(TestResponse $response): void

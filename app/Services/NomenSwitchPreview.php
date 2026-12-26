@@ -13,6 +13,8 @@ use Illuminate\Support\Facades\DB;
 /**
  * 影子報表：如果同步與文章匯入改成照 `nomens` 的解析結果寫邊，跟現在比會差在哪裡。唯讀，不寫任何資料。
  *
+ * 文章的兩種存法（`ArticleReader`）都列，連結各自從它放連結的表讀。
+ *
  * 只看最新一次同步、每篇文章最新一次匯入讀到的列（`NomenResolver::current()`）。切換後的規則：
  * - 專案的 `usedBy` 邊：GitHub 語言對上、而且過了證據門檻的節點，以及套件清單經對照表
  *   （`config/package_technologies.php`）對上的節點撐得起；topic 撐不起 `usedBy`，只能算旁證。
@@ -93,18 +95,26 @@ final class NomenSwitchPreview
         $techniques = Technique::all(['id', 'title', 'version'])->keyBy('id');
         $projects = Implementation::all(['id', 'title'])->keyBy('id');
         $kinds = [
-            Nomen::SOURCE_ABOUT_TECHNIQUES => [Nomen::RES_TECHNIQUE, 'documentation_technique', 'technique_id', fn (int $id) => $techniques[$id]->label ?? null],
-            Nomen::SOURCE_ABOUT_PROJECTS => [Nomen::RES_IMPLEMENTATION, 'documentation_implementation', 'implementation_id', fn (int $id) => $projects[$id]->title ?? null],
+            Nomen::SOURCE_ABOUT_TECHNIQUES => [Nomen::RES_TECHNIQUE, fn (int $id) => $techniques[$id]->label ?? null],
+            Nomen::SOURCE_ABOUT_PROJECTS => [Nomen::RES_IMPLEMENTATION, fn (int $id) => $projects[$id]->title ?? null],
         ];
         $result = [];
 
-        $contexts = $current->whereIn('source', array_keys($kinds))->pluck('context_id')->unique();
-        foreach (Documentation::whereIn('id', $contexts)->orderBy('title')->get(['id', 'title']) as $documentation) {
+        $contexts = $current->whereIn('source', array_keys($kinds))->groupBy('context_type')->map(fn (Collection $rows) => $rows->pluck('context_id')->unique());
+        $articles = Documentation::whereIn('id', $contexts[Nomen::CONTEXT_DOCUMENTATION] ?? [])->get(['id', 'title'])->toBase()
+            ->concat(Implementation::whereIn('id', $contexts[Nomen::CONTEXT_IMPLEMENTATION] ?? [])->get(['id', 'title']))
+            ->sortBy('title');
+        foreach ($articles as $article) {
             $linked = [];
             $add = [];
-            foreach ($kinds as $source => [$resType, $table, $column, $label]) {
-                $existing = DB::table($table)->where('documentation_id', $documentation->id)->pluck($column)->map(fn ($id) => (int) $id)->all();
-                $targets = $current->where('source', $source)->where('context_id', $documentation->id)
+            foreach ($kinds as $source => [$resType, $label]) {
+                $link = match (true) {
+                    $source === Nomen::SOURCE_ABOUT_TECHNIQUES => $article->techniques(),
+                    $article instanceof Implementation => $article->articleProjects(),
+                    default => $article->implementations(),
+                };
+                $existing = $link->newPivotQuery()->pluck($link->getRelatedPivotKeyName())->map(fn ($id) => (int) $id)->all();
+                $targets = $current->where('source', $source)->where('context_type', NomenRecorder::articleContext($article))->where('context_id', $article->id)
                     ->filter(fn (Nomen $row) => $row->isUsable() && $row->res_type === $resType && $label($row->res_id) !== null)
                     ->pluck('res_id')->unique()->all();
 
@@ -112,7 +122,7 @@ final class NomenSwitchPreview
                 $add = [...$add, ...$this->labels(array_diff($targets, $existing), $label)];
             }
 
-            $result[] = ['title' => $documentation->title, 'linked' => $linked, 'add' => $add];
+            $result[] = ['title' => $article->title, 'linked' => $linked, 'add' => $add];
         }
 
         return $result;
@@ -147,10 +157,13 @@ final class NomenSwitchPreview
      */
     private function concepts(Collection $current): array
     {
+        // 兩種存法的文章可能有相同的 id
+        $articles = fn (Collection $group) => $group->map(fn (Nomen $row) => $row->context_type.':'.$row->context_id)->unique()->count();
+
         return $current->where('source', Nomen::SOURCE_ABOUT_TECHNIQUES)->where('resolution', Nomen::UNRESOLVED)
             ->groupBy('normalized')
-            ->filter(fn (Collection $group) => $group->pluck('context_id')->unique()->count() >= 2)
-            ->map(fn (Collection $group) => ['string' => $group->sortBy('id')->first()->string, 'contexts' => $group->pluck('context_id')->unique()->count()])
+            ->filter(fn (Collection $group) => $articles($group) >= 2)
+            ->map(fn (Collection $group) => ['string' => $group->sortBy('id')->first()->string, 'contexts' => $articles($group)])
             ->sortBy('string')->values()->all();
     }
 
