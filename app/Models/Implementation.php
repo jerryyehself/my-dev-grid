@@ -7,6 +7,7 @@ use Database\Factories\ImplementationFactory;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Implementation extends Model
@@ -76,5 +77,15 @@ class Implementation extends Model
     public function techniques()
     {
         return $this->belongsToMany(Technique::class, 'technique_implementation')->withPivot('relation_id', 'manually_set_at')->withTimestamps();
+    }
+
+    /**
+     * 文章專屬的內容；專案沒有這一列。不要在作品的端點載入它：內文只由文章的端點輸出。
+     *
+     * @return HasOne<ArticleContent, $this>
+     */
+    public function articleContent(): HasOne
+    {
+        return $this->hasOne(ArticleContent::class);
     }
 }
