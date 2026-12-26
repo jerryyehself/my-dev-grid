@@ -50,7 +50,7 @@ class ReferenceDataSeederTest extends TestCase
         $this->deploySeed();
 
         $this->assertSame(17, Scope::count());
-        $this->assertSame(36, Relation::count());
+        $this->assertSame(46, Relation::count());
         // 不建帳號、不碰內容資料；唯一的技術節點是預設的 Claude Code
         $this->assertSame(0, User::count());
         $this->assertSame(0, Documentation::count());
@@ -66,10 +66,10 @@ class ReferenceDataSeederTest extends TestCase
         $this->deploySeed();
 
         $this->assertSame(17, Scope::count());
-        $this->assertSame(36, Relation::count());
+        $this->assertSame(46, Relation::count());
         $this->assertSame(1, Technique::count());
         $this->assertSame(17, Scope::withTrashed()->distinct()->count('name'));
-        $this->assertSame(36, Relation::withTrashed()->distinct()->count('name'));
+        $this->assertSame(46, Relation::withTrashed()->distinct()->count('name'));
     }
 
     #[TestDox('重跑部署 seed 不蓋掉後台改過的內容')]
@@ -135,7 +135,7 @@ class ReferenceDataSeederTest extends TestCase
         $this->assertSame('dcterms', $isVersionOf->source_vocabulary);
         // 原本就在的不動
         $this->assertSame($existingIds, Relation::whereNotIn('name', ['isVersionOf', 'hasVersion'])->orderBy('id')->pluck('id', 'name')->all());
-        $this->assertSame(36, Relation::count());
+        $this->assertSame(46, Relation::count());
     }
 
     #[TestDox('外部參考用的分類、兩組述詞與 Claude Code 技術節點會補進已有資料的資料庫')]
@@ -248,7 +248,7 @@ class ReferenceDataSeederTest extends TestCase
         $this->assertSame($existingRelationIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('id', 'name')->all());
         $this->assertSame($existingReverseIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('reverse_id', 'name')->all());
         $this->assertSame(17, Scope::count());
-        $this->assertSame(36, Relation::count());
+        $this->assertSame(46, Relation::count());
     }
 
     #[TestDox('文章引文的 references／isReferencedBy，位置、類號與反向是設計的樣子')]
@@ -289,7 +289,7 @@ class ReferenceDataSeederTest extends TestCase
         $newRelations = ['references', 'isReferencedBy'];
         Relation::whereIn('name', $newRelations)->update(['reverse_id' => null]);
         Relation::whereIn('name', $newRelations)->forceDelete();
-        $this->assertSame(34, Relation::count());
+        $this->assertSame(44, Relation::count());
         $existingScopeIds = Scope::orderBy('id')->pluck('id', 'name')->all();
         $existingRelationIds = Relation::orderBy('id')->pluck('id', 'name')->all();
         $existingReverseIds = Relation::orderBy('id')->pluck('reverse_id', 'name')->all();
@@ -305,8 +305,8 @@ class ReferenceDataSeederTest extends TestCase
         $this->assertSame($existingScopeIds, Scope::orderBy('id')->pluck('id', 'name')->all());
         $this->assertSame($existingRelationIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('id', 'name')->all());
         $this->assertSame($existingReverseIds, Relation::whereNotIn('name', $newRelations)->orderBy('id')->pluck('reverse_id', 'name')->all());
-        $this->assertSame(36, Relation::count());
-        $this->assertSame(36, Relation::withTrashed()->distinct()->count('name'));
+        $this->assertSame(46, Relation::count());
+        $this->assertSame(46, Relation::withTrashed()->distinct()->count('name'));
     }
 
     #[TestDox('重跑部署 seed 不把後台刪掉、取消配對的引文述詞建回來或配回去')]

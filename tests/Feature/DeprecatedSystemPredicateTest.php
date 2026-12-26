@@ -466,6 +466,36 @@ class DeprecatedSystemPredicateTest extends TestCase
         $this->assertSame($replacement->id, Relation::resolveByName('references')->id);
     }
 
+    #[TestDox('文章當成作品時匯入要寫的四條述詞與它們的反向，第一次棄用時一定要指定改用對象')]
+    public function test_work_predicates_require_a_replacement()
+    {
+        $this->actingAsOwner();
+
+        $names = [
+            'discussesTechnique', 'techniqueDiscussedBy', 'discussesProject', 'projectDiscussedBy',
+            'referencesDocument', 'documentReferencedBy', 'referencesWork', 'workReferencedBy',
+        ];
+        foreach ($names as $name) {
+            $relation = Relation::where('name', $name)->firstOrFail();
+
+            $this->patchJson("/api/relations/{$relation->id}/deprecation", ['deprecated' => true])
+                ->assertUnprocessable()
+                ->assertJsonValidationErrorFor('replaced_by_id');
+            $this->assertFalse($relation->fresh()->isDeprecated(), "{$name} 不該被棄用");
+        }
+    }
+
+    #[TestDox('influencesProject 由後台手動連，程式不依名稱取用，可以不指定改用對象就棄用')]
+    public function test_the_manual_work_predicate_can_be_deprecated_without_a_replacement()
+    {
+        $this->actingAsOwner();
+        $relation = Relation::where('name', 'influencesProject')->firstOrFail();
+
+        $this->patchJson("/api/relations/{$relation->id}/deprecation", ['deprecated' => true])->assertSuccessful();
+
+        $this->assertTrue($relation->fresh()->isDeprecated());
+    }
+
     #[TestDox('subjectOfProject 棄用後，只有 topic 證據的新配對用改用對象寫；之後有程式證據照樣升成 usedBy')]
     public function test_sync_follows_the_replacement_of_a_deprecated_subject_of_project()
     {

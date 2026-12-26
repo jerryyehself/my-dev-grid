@@ -67,6 +67,11 @@
 | `accompanies`（對稱） | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 兩個獨立但相伴而生、共同組成同一個產品的 repo，例如前後端拆分 |
 | `precedes`／`succeeds` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 依建立時間前後相接的同性質練習專案 |
 | `isBasedOnProject`／`isBasisForProject` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 建置產物與它的來源專案；跟 `descendantOf` 不同，後者是同一個譜系的前後代（含 fork） |
+| `discussesTechnique`／`techniqueDiscussedBy` | 實際執行 ↔ 使用技術（`uses`／`usedBy`） | 作品（例如文章）談到某個技術，跟程式有沒有用到它無關 |
+| `documentReferencedBy`／`referencesDocument` | 文件 ↔ 實際執行（`documents`／`documentedBy`） | 作品（例如文章）引用某一份外部來源（當成文件） |
+| `discussesProject`／`projectDiscussedBy` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 作品（例如文章）談到某個專案 |
+| `referencesWork`／`workReferencedBy` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 作品引用另一件作品，例如文章引用另一篇文章 |
+| `influencesProject`／`influencedByWork` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 作品的做法已經被專案採用；還在計畫中的不連 |
 
 文件 ↔ 文件的 `references`／`isReferencedBy` 是文章與它來源節裡列的外部來源：文章 `references` 被引用的那一頁。
 
