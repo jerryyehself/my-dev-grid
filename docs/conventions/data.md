@@ -71,3 +71,53 @@ migration 跑完到新版上線之間，舊版程式還在用新的資料庫結�
 - 會刪資料的 migration 第一次在正式環境跑之前，先照 [`zero-downtime-migrations.md`](../zero-downtime-migrations.md) §6.3 做一次備份：正式資料庫跑在 Lightsail 主機的 docker compose 裡，不是代管資料庫，主機有沒有開自動快照〔未驗證〕。
 
 每種變更的分次步驟、PostgreSQL 的鎖與 `lock_timeout`、用 `->online()` 建索引、回滾、合併前的檢查清單，都在 [`docs/zero-downtime-migrations.md`](../zero-downtime-migrations.md)，不要在這裡重寫一份。回滾方式與資料安全檢查寫進內部上線紀錄、PR 說明只寫已依內部清單完成，見 `CLAUDE.md`「高風險改動與資料庫結構變更」。
+
+## 資料歸屬
+
+每種資料、欄位、關係聽誰的。規則由表中的類別與測試守住（都是 `app/` 與 `tests/` 底下的檔名），這一節只指路；改規則時一起改這裡。
+
+- **站主**：登入後台的人。
+- **同步**：GitHub 同步（`SaveReposDataService`）。
+- **匯入**：把文章來源 repo 的原稿匯進網站（`ArticleSourceService`）。
+- **文章**：有 `article_contents` 的作品（`Implementation::isArticle()`）。它不是專案，同步與實作端點的寫入都不碰它（`ArticleWorkWriteTest`）。
+
+### 每種資料聽誰的
+
+| 資料與欄位 | 以誰為準 | 誰寫 | 衝突時 | 守住的地方 |
+| --- | --- | --- | --- | --- |
+| 文章的標題、日期、內文 | 網站；原稿只單向匯入 | 匯入、後台（`DocumentationWriter`） | 站上改過的贏，匯入要明確選擇覆蓋 | `ArticleSourceImportTest` |
+| 文章的發布狀態 | 網站 | 後台；匯入的新文章是草稿 | 更新匯入不改它 | `ArticleSourceImportTest` |
+| 引文建立的文件（`citation_key` 有值）的標題 | 原稿指定的標題；沒指定的聽網站 | 引文同步（`ArticleCitationLinker`）、後台 | 原稿指定的會蓋掉後台改的；沒指定的，後台改過就不動 | `ArticleSourceCitationsTest`、`SyncArticleCitationsCommandTest` |
+| 引文建立的文件的公開與否 | 引用它的文章 | 程式 | 至少一篇已發布的文章引用才公開；後台改的會在下次重算時蓋掉 | `DocumentationCitationSyncTest` |
+| 官方文件站 | 網址與初始標題在 `SaveReposDataService::OFFICIAL_DOCS`，建立後聽網站 | 同步建立（已發布）、後台 | 後台改的標題與公開與否留著。網址是同步認它的鍵，改了會另建一筆 | `SaveReposDataServiceTest` |
+| 其他外部文件 | 網站 | 後台、資料修正 migration | 引文對到同一個網址時共用這一筆，不改它 | `ArticleSourceCitationsTest` |
+| 技術的正式名與版本 | 對照表有列的聽程式（`SaveReposDataService::AUTHORITY`、`config/package_technologies.php`），其他聽資料庫 | 同步、後台 | 改名要一起上：對照表（有列的話）、`techniques`（含各版本）、舊名寫成 `res_labels` 別名。只改一邊，同步可能另建一筆 | `TechniqueAuthorityTest`、`SaveReposDataVocabularyTest` |
+| 技術的分類 | 資料庫 | 同步只在建立時給；之後是後台 | 同步不改既有的分類 | `SaveReposDataService` |
+| 技術的停用與合併 | 資料庫 | 後台（`TechniqueMerger`）、資料修正 migration | 同步改連改用對象；停用又沒有改用對象的跳過 | `TechniqueDeprecationTest`、`SaveReposDataVocabularyTest` |
+| GitHub 來的專案的標題、說明、網址、分類、建立時間、是否維護 | GitHub | 同步 | 同步蓋掉後台改的 | `SaveReposDataServiceTest` |
+| 專案的公開與否、副標題 | 網站 | 後台 | 同步不寫這兩欄 | `SaveReposDataService::save_repos_content()` |
+| 分類與述詞 | 資料庫；seeder 只給初始值 | 部署時的 seeder（只補缺的）、後台、資料修正 migration | 後台贏。被引用的述詞不能改身分欄位；程式用名稱找的分類（例如 `work`、`project`）不要改名 | `ReferenceDataSeederTest`、`RelationReferenceLockTest` |
+
+### 目前在用的述詞
+
+述詞寫的是連結實際存的方向；反向述詞是反著讀的名稱。
+
+| 述詞 | 歸哪種資料 | 證據在哪 | 衝突時 | 守住的地方 |
+| --- | --- | --- | --- | --- |
+| `usedBy`、`subjectOfProject`（技術 → 專案） | 專案 | GitHub 的語言、套件清單是 `usedBy`；只出現在 topic 的是 `subjectOfProject` | 站主指定過的贏（`manually_set_at`）。否則同步只升成 `usedBy`、不降、不刪 | `SaveReposDataEvidencePredicateTest`、`ImplementationTechniquePredicateApiTest` |
+| `isBasisFor`（文件 → 專案） | 專案 | 站主判斷 | 只有站主寫；有這條的專案，同步不寫技術邊 | `SaveReposDataEvidencePredicateTest` |
+| `requires`、`isVersionOf` | 技術 | 程式的對照表與套件版本 | 同步只補缺的；刪掉會補回 | `SaveReposDataServiceTest`、`TechniqueAuthorityTest` |
+| `specs`（官方文件 → 技術） | 技術 | `OFFICIAL_DOCS` | 同步只補缺的；刪掉會補回 | `SaveReposDataServiceTest` |
+| `broader`、`related` | 技術 | 站主判斷 | 只有站主寫，同步不碰 | `TechniqueSemanticRelationTest` |
+| `techniqueDiscussedBy`（技術 → 文章）、`discussesProject`（文章 → 專案） | 文章 | 原稿 front matter 的 `about_techniques`、`about_projects`；後台文章編輯 | 匯入只加、不刪不改。後台拿掉但原稿還列著，下次更新匯入會加回來 | `ArticleSourceAboutRelationsTest`、`ArticleWorkWriteTest` |
+| `documentReferencedBy`（文件 → 文章） | 文章 | 內文的來源節 | 來源節是唯一依據，拿掉一項就刪那條邊 | `ArticleSourceCitationsTest` |
+| `influencesProject`（文章 → 專案） | 文章 | 站主判斷：做法已經被專案採用 | 只在後台手動連 | `ArticleWorkWriteTest` |
+| 專案之間的沿革（`descendantOf`、`accompanies`、`precedes`） | 專案 | 站主判斷 | 只由手動 seeder 或資料修正 migration 寫 | `RepoLineageRelationsSeederTest` |
+
+其他述詞沒有自動來源，只有手動寫。`referencesWork`（文章引用文章）已有定義，還沒有程式在寫。程式依名稱取用的述詞列在 `Relation::SYSTEM_PREDICATES`，棄用時要指定改用對象（`DeprecatedSystemPredicateTest`）。
+
+### 新增與移除
+
+- **新增一種資料或述詞時，逐一檢查讀它的輸出**：圖譜與最短路徑（`GraphController`）、首頁版面（`HomeGraphLayout`）、清單與單筆端點、分類與述詞的計數和邊清單（`ScopeController`、`RelationEdgeQuery`）、訪客看不看得到草稿與不公開的資料（`GuestApiSweepTest`、`VisibleCountsTest`），以及前端的首頁、清單與圖譜頁。程式依名稱取用的新述詞要加進 `Relation::SYSTEM_PREDICATES`。
+- **同步在管的資料不要刪**：同步查詢不看已軟刪除的列，刪掉的專案、技術、官方文件站，下次同步只要還看得到就會另建一筆。專案改成不公開，技術停用，官方文件站改成草稿。
+- 同步建的邊刪掉也會補回。要改專案與技術的關係，在後台指定述詞（`ManualTechniqueEdges`），不要刪邊。
