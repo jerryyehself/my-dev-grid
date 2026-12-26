@@ -16,8 +16,18 @@ use Illuminate\Support\Facades\Schema;
  * 1. 先備份資料庫。
  * 2. 開一個上線 PR，把這個檔案複製到 `database/migrations/<當天的時間戳記>_move_articles_back_to_documentations.php`，
  *    同時還原只寫作品的程式，否則退回之後新增的文章又會寫到作品底下。
- * 3. 照一般流程上線。之後要再搬一次，把搬家那支換一個時間戳記再上線，新編號跟第一次相同。
- *    期間文章的連結改過的話，先更新那支的 `EXPECTED_LINKS`。
+ * 3. 照一般流程上線。部署期間不要新增、修改、刪除或匯入文章，理由見搬家那支的說明；跟合併技術互相等待而被取消時，
+ *    資料全部退回，重新部署就好。
+ *
+ * 退回之後要再搬一次：
+ * 1. 把搬家那支**複製**一份，檔名換成比退回那支晚的時間戳記；原本那份留著，它已經跑過，不會再跑。測試會自動改用最新的那一份。
+ * 2. 重跑一次上線前的唯讀查詢，照結果改新那份的 `EXPECTED_LINKS`。退回之後改過或重新匯入過文章，條數就會不同；
+ *    搬過又刪掉的文章也算在內（刪除不會刪連結）。
+ * 3. 搬家那支不認得文章引用文章（退回後是 `references` 連到另一篇文章）與專案採用文章（退回後是 `influences`），會停下來。
+ *    有這兩種連結時，同一個上線 PR 多放兩支 migration：新那份之前先刪掉它們；新那份之後，把 `article_moves.reverted`
+ *    裡 `entity_relations` 的 `referencesWork`、`influencesProject` 原樣插回去（不帶 id）。作品的編號不變，兩端不用換。
+ * 4. 退回之後才新增的文章不在對照表裡，也會停下來：先決定它的作品編號，加進新那份的 `ARTICLES` 與 `ArticleIdMap`。
+ * 搬過的每一篇，包括搬完之後才新增的、以及中間刪掉的，都會拿回第一次的作品編號。
  *
  * 做什麼（一個 transaction，任何一步不符就全部取消）：
  * - 搬過去的文章（`article_moves` 有紀錄）：把作品現在的標題、內文、日期、來源、公開狀態與連結寫回舊的那一列，
@@ -27,6 +37,10 @@ use Illuminate\Support\Facades\Schema;
  * - 真的刪掉作品，不是軟刪除：軟刪除的列還佔著編號，就不能用同樣的編號再搬一次。刪之前整列存進 `article_moves.reverted`。
  *
  * 舊的資料模型放不下的東西（LINKS 以外的連結、作品自己的別名）會讓它停下來，不默默丟掉。
+ *
+ * 搬完之後又被寫入的舊文章（部署期間有人存檔）也會讓它停下來：這次修改只在舊的那一列，作品沒有，直接退回會被蓋掉。
+ * 先比對舊文章跟作品，要留的補到作品上；再刪掉掛在舊文章底下的 `article_units` 與 `nomens`，把舊文章的 `updated_at`
+ * 改回 `article_moves.documentation_updated_at`，然後重新部署。
  */
 return new class extends Migration
 {
@@ -75,7 +89,9 @@ return new class extends Migration
     public function up(): void
     {
         DB::transaction(function () {
-            if (DB::table('article_contents')->doesntExist()) {
+            $moves = Schema::hasTable(self::MOVES) ? DB::table(self::MOVES)->whereNull('reverted_at')->orderBy('implementation_id')->get() : collect();
+            // 有搬過的紀錄、內容卻全部不見時不能跳過：會被記成跑過，由 problems() 停下來
+            if ($moves->isEmpty() && DB::table('article_contents')->doesntExist()) {
                 Log::info('搬回文章：沒有存成作品的文章，跳過');
 
                 return;
@@ -88,13 +104,11 @@ return new class extends Migration
 
             $works = DB::table('implementations')->whereIn('id', DB::table('article_contents')->select('implementation_id'))->orderBy('id')->get()->keyBy('id');
             $contents = DB::table('article_contents')->get()->keyBy('implementation_id');
-            $moved = Schema::hasTable(self::MOVES)
-                ? DB::table(self::MOVES)->whereNull('reverted_at')->pluck('documentation_id', 'implementation_id')->all()
-                : [];
+            $moved = $moves->pluck('documentation_id', 'implementation_id')->all();
             // 搬完之後才新增的沿用同一個編號
             $ids = $works->mapWithKeys(fn (object $work, int $id) => [$id => $moved[$id] ?? $id])->all();
 
-            $problems = $this->problems($ids, $moved);
+            $problems = $this->problems($ids, $moved, $moves->pluck('documentation_updated_at', 'documentation_id')->all());
             if ($problems !== []) {
                 throw new RuntimeException('搬回文章：有資料放不回去，什麼都沒有改：'.implode('；', $problems).'。');
             }
@@ -122,9 +136,10 @@ return new class extends Migration
      *
      * @param  array<int, int>  $ids  作品編號 => 文件編號
      * @param  array<int, int>  $moved  搬過來的那些：作品編號 => 文件編號
+     * @param  array<int, string|null>  $updatedAt  搬的當下舊文章的 `updated_at`：文件編號 => 時間
      * @return list<string>
      */
-    private function problems(array $ids, array $moved): array
+    private function problems(array $ids, array $moved, array $updatedAt): array
     {
         $list = fn (iterable $values) => collect($values)->implode('、');
         $problems = [];
@@ -137,6 +152,17 @@ return new class extends Migration
         $changed = array_diff($moved, $intact);
         if ($changed !== []) {
             $problems[] = "這幾號舊文章已經不在、被還原，或不再是文章：{$list($changed)}";
+        }
+        $written = collect([
+            DB::table('documentations')->whereIn('id', $moved)->get(['id', 'updated_at'])->filter(fn (object $row) => $row->updated_at !== $updatedAt[$row->id])->pluck('id'),
+            DB::table('article_units')->whereIn('article_id', $moved)->pluck('article_id'),
+            DB::table('nomens')->where('context_type', 'documentation')->whereIn('context_id', $moved)->pluck('context_id'),
+        ])->flatten()->unique()->sort();
+        if ($written->isNotEmpty()) {
+            $problems[] = "這幾號舊文章在搬完之後又被寫入過（部署期間有人存檔），作品沒有這次修改，處理方式見這支的說明：{$list($written)}";
+        }
+        if ($this->postScopeId() === null) {
+            $problems[] = '找不到分類 post';
         }
         $taken = DB::table('documentations')->whereIn('id', array_diff_key($ids, $moved))->orderBy('id')->pluck('id');
         if ($taken->isNotEmpty()) {
@@ -191,6 +217,7 @@ return new class extends Migration
             Schema::create(self::MOVES, function (Blueprint $table) {
                 $table->unsignedBigInteger('documentation_id')->primary();
                 $table->unsignedBigInteger('implementation_id')->unique();
+                $table->timestamp('documentation_updated_at')->nullable();
                 $table->timestamp('reverted_at')->nullable();
                 $table->json('reverted')->nullable();
             });

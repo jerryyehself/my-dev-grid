@@ -172,9 +172,17 @@ trait BuildsArticlesToMove
         ]);
     }
 
+    /** 再搬一次時會有第二份、時間戳記比較晚，測最新的那一份 */
+    private function movePath(): string
+    {
+        $paths = glob(database_path('migrations/*_move_articles_from_documentations_to_implementations.php'));
+
+        return $paths[array_key_last($paths)];
+    }
+
     private function moveMigration(): object
     {
-        $migration = require database_path('migrations/2026_12_27_000000_move_articles_from_documentations_to_implementations.php');
+        $migration = require $this->movePath();
         $migration->articles[21][1] = 'sha256:'.hash('sha256', self::DRAFT_KEY);
 
         return $migration;

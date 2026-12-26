@@ -65,14 +65,15 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
         DB::table('entity_relations')->insert(['entity_type' => 'implementation', 'subject_id' => $subject, 'object_id' => $object, 'relation_id' => $this->predicates[$predicate], 'created_at' => '2027-01-05 00:00:00', 'updated_at' => '2027-01-05 00:00:00']);
     }
 
-    #[TestDox('平常的 migrate 不會看到這支')]
-    public function test_a_normal_migrate_never_sees_it(): void
+    /** 只看資料夾，不看檔名：真的要退回時，這支會照說明複製進 `database/migrations/`，測試不能因此失敗 */
+    #[TestDox('平常的 migrate 不會讀備用的資料夾')]
+    public function test_a_normal_migrate_never_reads_the_standby_directory(): void
     {
         $migrator = app('migrator');
         $files = $migrator->getMigrationFiles([database_path('migrations'), ...$migrator->paths()]);
 
-        $this->assertArrayHasKey('2026_12_27_000000_move_articles_from_documentations_to_implementations', $files);
-        $this->assertSame([], array_filter($files, fn (string $path) => str_contains($path, 'move_articles_back') || str_contains($path, 'standby')));
+        $this->assertContains($this->movePath(), $files);
+        $this->assertSame([], array_filter($files, fn (string $path) => str_contains($path, 'standby')));
         $this->assertFileExists(database_path('standby_migrations/move_articles_back_to_documentations.php'));
     }
 
@@ -220,6 +221,53 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
         $this->assertSame($first, $this->worksSnapshot());
     }
 
+    #[TestDox('搬過之後刪掉的文章，退回再搬仍是原本的編號，也仍是已刪除')]
+    public function test_an_article_deleted_in_between_can_move_again(): void
+    {
+        $this->buildMovedArticles();
+        DB::table('implementations')->where('id', 27)->update(['deleted_at' => '2027-01-06 00:00:00']);
+        $this->reverseMigration()->up();
+        DB::table('documentations')->where('id', 18)->update(['deleted_at' => '2027-01-07 00:00:00']);
+
+        $this->moveMigration()->up();
+
+        $this->assertSame(
+            [27 => '2027-01-06 00:00:00', 29 => '2027-01-07 00:00:00'],
+            DB::table('implementations')->whereBetween('id', [23, 33])->whereNotNull('deleted_at')->orderBy('id')->pluck('deleted_at', 'id')->all(),
+        );
+    }
+
+    #[TestDox('照說明處理兩種連結之後可以再搬，補回來的連結跟原本相同')]
+    public function test_links_between_articles_survive_the_documented_second_move(): void
+    {
+        $this->buildMovedArticles();
+        $this->link(23, 24, 'referencesWork');
+        $this->link(25, 3, 'influencesProject');
+        $first = $this->worksSnapshot();
+        $this->reverseMigration()->up();
+        try {
+            $this->moveMigration()->up();
+            $this->fail('應該停下來');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('有別的文件連到這幾篇文章：13', $e->getMessage());
+            $this->assertStringContainsString('有 aboutProject 以外的連結，沒有對應的新述詞，文章：14', $e->getMessage());
+        }
+
+        DB::table('entity_relations')->where(['entity_type' => 'documentation', 'subject_id' => 12, 'object_id' => 13])->delete();
+        DB::table('documentation_implementation')->where('relation_id', $this->predicates['influences'])->delete();
+        $this->moveMigration()->up();
+        $restored = array_intersect_key($this->predicates, ['referencesWork' => true, 'influencesProject' => true]);
+        foreach (DB::table('article_moves')->pluck('reverted') as $reverted) {
+            foreach (json_decode($reverted, true)['entity_relations'] as $row) {
+                if (in_array($row['relation_id'], $restored, true)) {
+                    DB::table('entity_relations')->insert(array_diff_key($row, ['id' => true]));
+                }
+            }
+        }
+
+        $this->assertSame($first, $this->worksSnapshot());
+    }
+
     #[TestDox('退回後，新舊編號都讀得到同一篇，回應是舊編號')]
     public function test_the_current_code_serves_the_articles_after_the_reverse(): void
     {
@@ -247,6 +295,11 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
         yield '舊文章不見了' => [fn () => DB::table('documentations')->where('id', 14)->delete(), '不再是文章：14'];
         yield '舊文章被還原' => [fn () => DB::table('documentations')->where('id', 14)->update(['deleted_at' => null]), '不再是文章：14'];
         yield '舊文章換了分類' => [fn (self $test) => DB::table('documentations')->where('id', 14)->update(['type' => $test->scopes['document']]), '不再是文章：14'];
+        yield '內容全部不見了' => [fn () => DB::table('article_contents')->delete(), '內容已經不在：23、24、25'];
+        yield '舊文章搬完又被修改' => [fn () => DB::table('documentations')->where('id', 14)->update(['title' => 'x', 'updated_at' => '2026-12-27 00:00:00']), '又被寫入過（部署期間有人存檔），作品沒有這次修改，處理方式見這支的說明：14'];
+        yield '舊文章搬完又切了段落' => [fn (self $test) => $test->insertUnit(14, 'lead'), '處理方式見這支的說明：14'];
+        yield '舊文章搬完又記了 nomens' => [fn (self $test) => $test->insertNomen(14, 'technique-1'), '處理方式見這支的說明：14'];
+        yield '找不到分類 post' => [fn () => DB::table('scopes')->where('name', 'post')->update(['name' => 'renamed']), '找不到分類 post'];
         yield '新文章的編號已經有文件' => [function (self $test) {
             $test->addNewArticle(36);
             $test->insertDocumentation(36, 'document');

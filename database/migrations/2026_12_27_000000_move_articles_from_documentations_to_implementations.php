@@ -26,7 +26,8 @@ use Illuminate\Support\Facades\Schema;
  * `article_moves`，再搬一次時沿用原本的作品編號，所以搬完之後才新增的文章，退回再搬編號也不變。
  *
  * 分三種情況：
- * - 沒有任何文章（全新的資料庫、測試環境）：跳過。
+ * - 沒有任何文章（全新的資料庫、測試環境）：跳過。正式環境有文件卻找不到文章（例如分類 `post` 改了名）會停下來：
+ *   跳過會被記成跑過，之後就不會再搬。
  * - 已經搬過、沒有退回：什麼都不做。
  * - 對照表一篇都對不上、又不是正式環境：本機資料庫，文章編號本來就跟正式站不同，全部照流水號給，也不比對
  *   EXPECTED_LINKS。正式環境一篇都對不上就是資料錯了，會停下來。
@@ -38,6 +39,14 @@ use Illuminate\Support\Facades\Schema;
  *
  * PostgreSQL 先鎖住會讀寫的表（SHARE ROW EXCLUSIVE：擋寫入，不擋讀取），檢查完到搬完之間資料不會變；等超過 5 秒就放棄。
  * 讀取在 commit 之前都看到搬之前的樣子。
+ *
+ * **從開始部署到新版上線之間，不要新增、修改、刪除或匯入文章。** 搬的時候剛好送來的寫入會等到搬完才執行，改到的是
+ * 已經標成刪除的舊文章：請求回 404，作品上也看不到這次修改。退回的 migration 遇到這種舊文章會停下來並列出編號。
+ *
+ * 搬的時候也不要合併技術：合併先鎖技術再改連結，這支先鎖連結表、寫入時外鍵才去鎖技術，可能互相等待。順序沒辦法排成
+ * 一致（一般的寫入都是先改連結、再由外鍵鎖技術）。真的遇到時 PostgreSQL 會取消其中一邊：這支被取消的話全部退回，
+ * 重新部署就會再跑一次；合併被取消的話，再合併一次就好。合併可能讓談到技術的連結變少，重新部署前先重跑唯讀查詢，
+ * 條數不同就改 EXPECTED_LINKS。
  */
 return new class extends Migration
 {
@@ -121,6 +130,9 @@ return new class extends Migration
         DB::transaction(function () {
             $post = $this->scopeId('post');
             if ($post === null || DB::table('documentations')->where('type', $post)->doesntExist()) {
+                if (app()->isProduction() && DB::table('documentations')->exists()) {
+                    throw new RuntimeException('搬移文章：有文件卻找不到任何文章（分類 post 可能改了名或已刪除），什麼都沒有改。');
+                }
                 Log::info('搬移文章：沒有文章，跳過');
 
                 return;
@@ -140,10 +152,10 @@ return new class extends Migration
 
             $articles = DB::table('documentations')->where('type', $post)->orderBy('id')->get()->keyBy('id');
             $known = $moves->pluck('implementation_id', 'documentation_id')->all();
-            $production = app()->isProduction() || $this->matching($articles) !== [];
+            $production = app()->isProduction() || $this->matching($articles, $known) !== [];
             $fixed = ($production ? array_map(fn (array $article) => $article[0], $this->articles) : []) + $known;
 
-            $problems = $this->problems($articles, $fixed, $production);
+            $problems = $this->problems($articles, $fixed, $known, $production);
             if ($problems !== []) {
                 throw new RuntimeException('搬移文章：資料跟預期不同，什麼都沒有改：'.implode('；', $problems).'。');
             }
@@ -180,16 +192,17 @@ return new class extends Migration
      *
      * @param  Collection<int, object>  $articles  全部的文章，含已軟刪除的，以編號為鍵
      * @param  array<int, int>  $fixed  固定編號的文章：舊編號 => 新編號
+     * @param  array<int, int>  $known  以前搬過又退回的文章：舊編號 => 新編號
      * @return list<string>
      */
-    private function problems(Collection $articles, array $fixed, bool $production): array
+    private function problems(Collection $articles, array $fixed, array $known, bool $production): array
     {
         $ids = $articles->keys()->all();
         $list = fn (iterable $values) => collect($values)->implode('、');
         $problems = [];
 
         if ($production) {
-            $missing = array_diff(array_keys($this->articles), $this->matching($articles));
+            $missing = array_diff(array_keys($this->articles), $this->matching($articles, $known));
             if ($missing !== []) {
                 $problems[] = "這幾篇找不到、已刪除，或來源的短名不同：{$list($missing)}";
             }
@@ -264,19 +277,20 @@ return new class extends Migration
     }
 
     /**
-     * 沒刪除、編號與短名都跟 ARTICLES 相同的文章。
+     * 編號與短名都跟 ARTICLES 相同、沒刪除的文章。以前搬過又退回的，中間刪掉也算：編號早就確定，刪除是搬過之後的修改。
      *
      * @param  Collection<int, object>  $articles
+     * @param  array<int, int>  $known
      * @return list<int>
      */
-    private function matching(Collection $articles): array
+    private function matching(Collection $articles, array $known): array
     {
         return collect($this->articles)
-            ->filter(function (array $expected, int $id) use ($articles) {
+            ->filter(function (array $expected, int $id) use ($articles, $known) {
                 $article = $articles->get($id);
                 $key = (string) $article?->source_key;
 
-                return $article !== null && $article->deleted_at === null && in_array($expected[1], [$key, 'sha256:'.hash('sha256', $key)], true);
+                return $article !== null && ($article->deleted_at === null || isset($known[$id])) && in_array($expected[1], [$key, 'sha256:'.hash('sha256', $key)], true);
             })
             ->keys()
             ->all();
@@ -328,6 +342,7 @@ return new class extends Migration
             Schema::create(self::MOVES, function (Blueprint $table) {
                 $table->unsignedBigInteger('documentation_id')->primary()->comment('文章在 documentations 的編號；不加外鍵，兩邊的列刪掉後紀錄還要在');
                 $table->unsignedBigInteger('implementation_id')->unique()->comment('文章在 implementations 的編號；不加外鍵，理由同上');
+                $table->timestamp('documentation_updated_at')->nullable()->comment('搬的當下舊文章的 updated_at；之後不同，就是搬完又有人寫到舊的那一列');
                 $table->timestamp('reverted_at')->nullable()->comment('退回 documentations 的時間；現在是作品的是空值');
                 $table->json('reverted')->nullable()->comment('最近一次退回時刪掉的作品、內容與連結，刪掉前的整列');
             });
@@ -357,7 +372,7 @@ return new class extends Migration
                 'updated_at' => $article->updated_at,
                 ...array_intersect_key((array) $article, array_flip(self::CONTENT)),
             ]);
-            DB::table(self::MOVES)->updateOrInsert(['documentation_id' => $old], ['implementation_id' => $new, 'reverted_at' => null]);
+            DB::table(self::MOVES)->updateOrInsert(['documentation_id' => $old], ['implementation_id' => $new, 'documentation_updated_at' => $article->updated_at, 'reverted_at' => null]);
             $ids[$old] = $new;
         }
 

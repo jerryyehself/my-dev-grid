@@ -19,7 +19,7 @@ use Tests\Concerns\BuildsArticlesToMove;
 use Tests\TestCase;
 
 /**
- * 2026_12_27_000000_move_articles_from_documentations_to_implementations：文章搬成作品。
+ * move_articles_from_documentations_to_implementations：文章搬成作品。
  *
  * 守三件事：搬過去的每一欄、每條連結都跟原本相同；任何一個前提不成立就什麼都不改；搬完之後，目前的程式
  * （還沒改成寫作品的那一版）讀到的跟搬之前一樣。退回的測試在 `MoveArticlesBackToDocumentationsMigrationTest`。
@@ -198,6 +198,10 @@ class MoveArticlesFromDocumentationsToImplementationsMigrationTest extends TestC
         yield '有 note' => [$document(21, ['note' => 'x']), '放 note，這幾篇卻有值：21'];
         yield '有引文鍵' => [$document(14, ['citation_key' => 'x']), '放 citation_key，這幾篇卻有值：14'];
 
+        foreach (['url', 'uri', 'note', 'citation_key'] as $column) {
+            yield "已刪除的文章有 {$column}" => [$document(7, [$column => 'x']), "放 {$column}，這幾篇卻有值：7"];
+        }
+
         yield '新編號被公開的專案用掉' => [$project(23), '已經有資料（含不公開與已軟刪除的）：23'];
         yield '新編號被不公開的專案用掉' => [$project(27, ['is_visible' => false]), '已軟刪除的）：27'];
         yield '新編號被已刪除的專案用掉' => [$project(33, ['deleted_at' => '2026-12-01 00:00:00']), '已軟刪除的）：33'];
@@ -305,6 +309,37 @@ class MoveArticlesFromDocumentationsToImplementationsMigrationTest extends TestC
 
         $this->assertSame($before, $this->snapshot());
         $this->assertFalse(Schema::hasTable('article_moves'));
+    }
+
+    /** @return iterable<string, array{0: Closure}> */
+    public static function missingArticles(): iterable
+    {
+        yield '分類改了名' => [fn () => DB::table('scopes')->where('name', 'post')->update(['name' => 'renamed'])];
+        yield '分類已刪除' => [fn () => DB::table('scopes')->where('name', 'post')->update(['deleted_at' => '2026-12-01 00:00:00'])];
+        yield '文章都換了分類' => [fn (self $test) => DB::table('documentations')->where('type', $test->scopes['post'])->update(['type' => $test->scopes['document']])];
+    }
+
+    #[DataProvider('missingArticles')]
+    #[TestDox('正式環境有文件卻找不到文章就停下來，不會當成沒事')]
+    public function test_production_never_skips_when_documentations_exist(Closure $break): void
+    {
+        $this->buildArticles();
+        $break($this);
+        $this->app['env'] = 'production';
+
+        $this->assertStops('有文件卻找不到任何文章');
+    }
+
+    #[TestDox('正式環境的空資料庫照樣跳過')]
+    public function test_an_empty_production_database_is_skipped(): void
+    {
+        $this->seedReferenceData();
+        $this->app['env'] = 'production';
+        $before = $this->snapshot();
+
+        $this->moveMigration()->up();
+
+        $this->assertSame($before, $this->snapshot());
     }
 
     #[TestDox('跑第二次沒有任何變化')]
