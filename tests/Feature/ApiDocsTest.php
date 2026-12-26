@@ -86,6 +86,7 @@ class ApiDocsTest extends TestCase
             '/graph', '/graph/path',
             '/user', '/auth/logout', '/auth/refresh', '/auth/session',
             '/article-sources', '/article-sources/import',
+            '/articles', '/articles/{article}',
         ] as $path) {
             $this->assertArrayHasKey($path, $paths, "{$path} 應該在 OpenAPI 文件裡。");
         }
@@ -213,6 +214,33 @@ class ApiDocsTest extends TestCase
         );
         $this->assertArrayHasKey('409', $import);
         $this->assertArrayHasKey('422', $import);
+    }
+
+    #[TestDox('文章的兩個讀取端點在文件中有完整的欄位與說明')]
+    public function test_article_responses_are_described()
+    {
+        $document = $this->document();
+        $list = $document['paths']['/articles']['get'];
+        $show = $document['paths']['/articles/{article}']['get'];
+
+        $this->assertSame([], $list['security']);
+        $this->assertSame([], $show['security']);
+        $this->assertStringContainsString('兩個編號', $show['description']);
+        $this->assertSame('integer', $show['parameters'][0]['schema']['type']);
+        $this->assertArrayHasKey('404', $show['responses']);
+
+        $reference = '#/components/schemas/ArticleResource';
+        $this->assertSame($reference, $list['responses']['200']['content']['application/json']['schema']['properties']['data']['items']['$ref']);
+        $this->assertSame($reference, $show['responses']['200']['content']['application/json']['schema']['$ref']);
+
+        $fields = $document['components']['schemas']['ArticleResource']['properties'];
+        $this->assertSame(
+            ['id', 'type', 'title', 'url', 'uri', 'body', 'note', 'status', 'creation_date', 'created_at', 'updated_at', 'scope', 'techniques', 'implementations'],
+            array_keys($fields)
+        );
+        $this->assertSame('integer', $fields['id']['type']);
+        $this->assertNotEmpty($fields['id']['description']);
+        $this->assertSame(['string', 'null'], $fields['body']['type']);
     }
 
     #[TestDox('文件中的錯誤回應採用 problem details')]

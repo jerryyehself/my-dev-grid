@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\ArticleController;
 use App\Http\Controllers\ArticleSourceController;
 use App\Http\Controllers\Auth\CurrentUserController;
 use App\Http\Controllers\Auth\TokenLoginController;
@@ -83,6 +84,7 @@ Route::apiResources([
     'documentations' => DocumentationController::class,
     'techniques' => TechniqueController::class,
     'implementations' => ImplementationController::class,
+    'articles' => ArticleController::class,
 ], ['only' => ['index', 'show']]);
 
 // 寫（store/update/destroy）收斂到「有沒有登入」，實際擋權邏輯在
