@@ -90,7 +90,8 @@ class MoveArticlesBackToDocumentationsMigrationTest extends TestCase
         File::ensureDirectoryExists($directory);
 
         try {
-            File::copy(database_path('standby_migrations/move_articles_back_to_documentations.php'), "{$directory}/2027_01_01_000000_move_articles_back_to_documentations.php");
+            // 用不會有人真的用到的時間：跟 database/migrations/ 裡的同名就會被當成已經跑過
+            File::copy(database_path('standby_migrations/move_articles_back_to_documentations.php'), "{$directory}/9999_12_31_000000_move_articles_back_to_documentations.php");
             $this->artisan('migrate', ['--path' => $directory, '--realpath' => true, '--force' => true])->assertSuccessful();
         } finally {
             File::deleteDirectory($directory);
