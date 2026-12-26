@@ -26,7 +26,8 @@ use Illuminate\Support\Facades\Schema;
  * 3. 搬家那支不認得文章引用文章（退回後是 `references` 連到另一篇文章）與專案採用文章（退回後是 `influences`），會停下來。
  *    有這兩種連結時，同一個上線 PR 多放兩支 migration：新那份之前先刪掉它們；新那份之後，把 `article_moves.reverted`
  *    裡 `entity_relations` 的 `referencesWork`、`influencesProject` 原樣插回去（不帶 id）。作品的編號不變，兩端不用換。
- * 4. 退回之後才新增的文章不在對照表裡，也會停下來：先決定它的作品編號，加進新那份的 `ARTICLES` 與 `ArticleIdMap`。
+ * 4. 退回之後才新增的文章不在對照表裡，也會停下來：先決定它的作品編號（沒有用過，而且流水號已經推過它），加進新那份的
+ *    `ARTICLES` 與 `ArticleIdMap`。寫死對照表的測試是故意的，要一起改。
  * 搬過的每一篇，包括搬完之後才新增的、以及中間刪掉的，都會拿回第一次的作品編號。
  *
  * 做什麼（一個 transaction，任何一步不符就全部取消）：

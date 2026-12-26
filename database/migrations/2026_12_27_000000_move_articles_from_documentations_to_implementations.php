@@ -124,6 +124,13 @@ return new class extends Migration
      */
     public array $articles = self::ARTICLES;
 
+    /**
+     * 就是 EXPECTED_LINKS。再搬一次時會照當時的資料改條數，測試用自己造的資料，條數另外指定。
+     *
+     * @var array<string, int>
+     */
+    public array $expectedLinks = self::EXPECTED_LINKS;
+
     public function up(): void
     {
         // PostgreSQL 的 migrator 本來就會包 transaction；自己再包一層，SQLite 與直接呼叫時也一樣
@@ -258,8 +265,8 @@ return new class extends Migration
             }
             if ($production) {
                 $count = $this->rows($link['from'], array_keys($this->articles))->where('relation_id', $relationId)->count();
-                if ($count !== self::EXPECTED_LINKS[$name]) {
-                    $problems[] = "{$name} 預期 ".self::EXPECTED_LINKS[$name]." 條，實際 {$count} 條";
+                if ($count !== $this->expectedLinks[$name]) {
+                    $problems[] = "{$name} 預期 ".$this->expectedLinks[$name]." 條，實際 {$count} 條";
                 }
             }
         }
