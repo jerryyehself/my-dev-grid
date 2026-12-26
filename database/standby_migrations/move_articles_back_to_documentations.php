@@ -26,8 +26,8 @@ use Illuminate\Support\Facades\Schema;
  * 3. 搬家那支不認得文章引用文章（`referencesWork`，退回後是 `references` 連到另一篇文章），會停下來。目前沒有程式寫這種連結；
  *    有的話，同一個上線 PR 多放兩支 migration：新那份之前先刪掉它們；新那份之後，把 `article_moves.reverted`
  *    裡 `entity_relations` 的 `referencesWork` 原樣插回去（不帶 id）。作品的編號不變，兩端不用換。
- * 4. 退回之後才新增的文章不在對照表裡，也會停下來：先決定它的作品編號（沒有用過，而且流水號已經推過它），加進新那份的
- *    `ARTICLES` 與 `ArticleIdMap`。寫死對照表的測試是故意的，要一起改。
+ * 4. 退回之後才新增的文章不在對照表裡，也會停下來：先決定它的作品編號（沒有用過、流水號已經推過它，而且不能是
+ *    12–22：那是搬走的文章的舊編號，舊網址要靠它轉到新網址），加進新那份的 `ARTICLES` 與 `ArticleIdMap`。寫死對照表的測試是故意的，要一起改。
  * 搬過的每一篇，包括搬完之後才新增的、以及中間刪掉的，都會拿回第一次的作品編號。
  *
  * 做什麼（一個 transaction，任何一步不符就全部取消）：
@@ -42,7 +42,9 @@ use Illuminate\Support\Facades\Schema;
  *
  * 搬完之後又被寫入的舊文章（部署期間有人存檔）也會讓它停下來：這次修改只在舊的那一列，作品沒有，直接退回會被蓋掉。
  * 先比對舊文章跟作品，要留的補到作品上；再刪掉掛在舊文章底下的 `article_units` 與 `nomens`，把舊文章的 `updated_at`
- * 改回 `article_moves.documentation_updated_at`，然後重新部署。
+ * 改回 `article_moves.documentation_updated_at`，然後重新部署。退回完成後跑一次 `php artisan articles:sync-citations`：
+ * 舊文章被寫入或刪除時，它引用的文件會一起改回草稿，要靠這支指令重算。
+ * 只改了連結（標題、內文、狀態都沒動）的寫入查不出來，不會停，那次修改會不見；存檔的人當時看到的是 404。
  */
 return new class extends Migration
 {
