@@ -19,6 +19,7 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\Concerns\CapturesSecurityEvents;
+use Tests\Concerns\CreatesArticleDocuments;
 use Tests\TestCase;
 
 /**
@@ -31,6 +32,7 @@ use Tests\TestCase;
 class ArticleWriteTest extends TestCase
 {
     use CapturesSecurityEvents;
+    use CreatesArticleDocuments;
     use RefreshDatabase;
 
     /** 寫文章會動到、或不該動到的資料表 */
@@ -95,7 +97,7 @@ class ArticleWriteTest extends TestCase
     /** 一篇已經連好技術、專案、引用、段落單位，也記過匯入名稱的文章。 */
     private function existingArticle(): Documentation
     {
-        $id = $this->postJson('/api/documentations', $this->payload(['title' => '既有文章', 'note' => '備註']))->assertCreated()->json('data.id');
+        $id = $this->createArticleDocument($this->payload(['title' => '既有文章', 'note' => '備註']));
         $article = Documentation::findOrFail($id);
         app(NomenRecorder::class)->recordArticle($article, ['techniques' => ['Alpha'], 'projects' => ['Site']]);
 
@@ -173,8 +175,8 @@ class ArticleWriteTest extends TestCase
 
         foreach (['documentations', 'articles'] as $resource) {
             $this->putJson("/api/{$resource}/{$article->id}", $this->payload(['title' => $resource]))->assertOk();
-            $this->postJson("/api/{$resource}", $this->payload())->assertUnprocessable()->assertJsonValidationErrors(['techniques.0.relation_id']);
         }
+        $this->postJson('/api/articles', $this->payload())->assertUnprocessable()->assertJsonValidationErrors(['techniques.0.relation_id']);
     }
 
     #[TestDox('新增與修改的回應，data 跟讀取那篇文章的回應逐字相同')]
@@ -233,6 +235,26 @@ class ArticleWriteTest extends TestCase
         }
 
         $this->assertSame($before, $this->database());
+    }
+
+    #[TestDox('文件的端點不能建出文章，也不能把別種文件改成文章：回 422 並指到文章的端點，什麼都不寫')]
+    public function test_documentation_endpoints_never_make_an_article(): void
+    {
+        $document = Documentation::factory()->create(['type' => $this->scope('document'), 'body' => self::BODY]);
+        $before = $this->database(raw: true);
+
+        foreach ([['POST', '/api/documentations'], ['PUT', "/api/documentations/{$document->id}"], ['PATCH', "/api/documentations/{$document->id}"]] as [$method, $url]) {
+            foreach ([$this->post, (string) $this->post] as $type) {
+                $errors = $this->json($method, $url, $this->payload(['type' => $type]))->assertUnprocessable()->json('errors');
+                $this->assertSame(['type'], array_keys($errors), $method);
+                $this->assertStringContainsString('/api/articles', $errors['type'][0]);
+            }
+        }
+        $this->assertSame($before, $this->database(raw: true));
+
+        // 別的分類照常
+        $this->putJson("/api/documentations/{$document->id}", ['type' => $this->scope('sourcesite'), 'title' => '改過'])->assertOk();
+        $this->postJson('/api/documentations', ['type' => $this->scope('document'), 'title' => '新文件'])->assertCreated();
     }
 
     #[TestDox('授權規則不放行時，新增、修改、刪除都回 403，什麼都不寫')]

@@ -21,6 +21,7 @@ use LogicException;
 use PHPUnit\Framework\Attributes\TestDox;
 use RuntimeException;
 use Tests\Concerns\CapturesSecurityEvents;
+use Tests\Concerns\CreatesArticleDocuments;
 use Tests\TestCase;
 
 /**
@@ -31,6 +32,7 @@ use Tests\TestCase;
 class DocumentationCitationSyncTest extends TestCase
 {
     use CapturesSecurityEvents;
+    use CreatesArticleDocuments;
     use RefreshDatabase;
 
     private int $post;
@@ -59,8 +61,8 @@ class DocumentationCitationSyncTest extends TestCase
         $this->asGuest(fn () => $this->getJson("/api/documentations/{$cited[0]}")->assertOk());
     }
 
-    #[TestDox('後台新增已發布的文章：引用的文件一建立就公開')]
-    public function test_creating_a_published_article_publishes_its_cited_documents(): void
+    #[TestDox('已發布的文章加上來源：引用的文件一建立就公開')]
+    public function test_a_published_article_publishes_new_its_cited_documents(): void
     {
         $id = $this->createArticle(['- A：https://example.com/a'], Documentation::STATUS_PUBLISHED);
 
@@ -168,6 +170,7 @@ class DocumentationCitationSyncTest extends TestCase
     #[TestDox('補邊時另一次同步搶先建了同一條邊：重查後照常完成，外層 transaction 沒壞')]
     public function test_edge_unique_conflict_falls_back_without_aborting_the_transaction(): void
     {
+        $id = $this->createArticleDocument(['type' => $this->post, 'title' => '撞邊的文章', 'status' => Documentation::STATUS_PUBLISHED]);
         $relationId = (int) Relation::where('name', 'references')->value('id');
         $inserted = null;
         // 在「查這篇文章已有哪些邊」之後、補邊之前，搶先插入第一條邊：用查詢事件在那個 select 之後插入
@@ -184,13 +187,12 @@ class DocumentationCitationSyncTest extends TestCase
             }
         });
 
-        $response = $this->postJson('/api/documentations', [
+        $this->putJson("/api/documentations/{$id}", [
             'type' => $this->post, 'title' => '撞邊的文章', 'status' => Documentation::STATUS_PUBLISHED,
             'body' => self::body(['- 搶先的：https://example.com/race', '- 之後的：https://example.com/after']),
-        ])->assertCreated();
+        ])->assertOk();
 
         $this->assertGreaterThan(0, $inserted);
-        $id = (int) $response->json('data.id');
         $edges = EntityRelation::where('subject_id', $id)->orderBy('id')->get();
         $this->assertSame([(int) $inserted], $edges->take(1)->pluck('id')->map(fn ($v) => (int) $v)->all());
         $this->assertCount(2, $edges);
@@ -202,6 +204,7 @@ class DocumentationCitationSyncTest extends TestCase
     #[TestDox('撞唯一索引但重查不到那條邊：丟錯、整筆不寫，不當成已經有了')]
     public function test_edge_conflict_without_a_row_fails_loudly(): void
     {
+        $id = $this->createArticleDocument(['type' => $this->post, 'title' => '撞邊的文章', 'status' => Documentation::STATUS_PUBLISHED]);
         $relationId = (int) Relation::where('name', 'references')->value('id');
         $inserted = null;
         DB::listen(function (QueryExecuted $query) use (&$inserted, $relationId) {
@@ -225,7 +228,7 @@ class DocumentationCitationSyncTest extends TestCase
 
         $this->withoutExceptionHandling();
         try {
-            $this->postJson('/api/documentations', [
+            $this->putJson("/api/documentations/{$id}", [
                 'type' => $this->post, 'title' => '撞邊的文章', 'status' => Documentation::STATUS_PUBLISHED,
                 'body' => self::body(['- 搶先的：https://example.com/race']),
             ]);
@@ -235,9 +238,10 @@ class DocumentationCitationSyncTest extends TestCase
         }
 
         $this->assertSame($count, Documentation::count());
+        $this->assertNull(Documentation::findOrFail($id)->body);
     }
 
-    #[TestDox('文章改成其他分類：引用邊刪掉、被引用的文件變回草稿，之後發布也不公開；改回文章再建回來')]
+    #[TestDox('文章改成其他分類：引用邊刪掉、被引用的文件變回草稿，之後發布也不公開；不能再改回文章')]
     public function test_leaving_the_post_scope_unlinks_citations(): void
     {
         $id = $this->createArticle(['- A：https://example.com/a', '- 共用：https://example.com/shared'], Documentation::STATUS_PUBLISHED);
@@ -260,10 +264,9 @@ class DocumentationCitationSyncTest extends TestCase
         $this->updateArticle($id, ['status' => Documentation::STATUS_PUBLISHED]);
         $this->assertSame([Documentation::STATUS_DRAFT], $this->statuses([$a]));
 
-        // 改回文章：內文沒變也重新同步，邊與狀態都回來
-        $this->updateArticle($id, ['type' => $this->post]);
-        $this->assertSame([$a, $shared], $this->citedDocuments($id));
-        $this->assertSame([Documentation::STATUS_PUBLISHED, Documentation::STATUS_PUBLISHED], $this->statuses([$a, $shared]));
+        // 文件不能改成文章，要從文章的端點新增
+        $this->putJson("/api/documentations/{$id}", ['type' => $this->post, 'title' => '改回文章'])->assertUnprocessable()->assertJsonValidationErrors(['type']);
+        $this->assertSame([], $this->citedDocuments($id));
     }
 
     #[TestDox('分類改變的不是文章、或只改了別的欄位：不動引用邊')]
@@ -302,7 +305,7 @@ class DocumentationCitationSyncTest extends TestCase
         Http::assertSentCount(1);
     }
 
-    #[TestDox('後台新增、改內文時，被引用頁面的標題在寫入的 transaction 外面先抓好')]
+    #[TestDox('後台改內文時，被引用頁面的標題在寫入的 transaction 外面先抓好')]
     public function test_titles_are_fetched_outside_the_write_transaction(): void
     {
         $base = DB::transactionLevel();
@@ -343,6 +346,7 @@ class DocumentationCitationSyncTest extends TestCase
     #[TestDox('同步的 log：attached 是這次真的新建的邊數，撞到別人建好的不算')]
     public function test_log_counts_only_edges_actually_attached(): void
     {
+        $id = $this->createArticleDocument(['type' => $this->post, 'title' => '撞邊的文章', 'status' => Documentation::STATUS_PUBLISHED]);
         $relationId = (int) Relation::where('name', 'references')->value('id');
         $inserted = null;
         DB::listen(function (QueryExecuted $query) use (&$inserted, $relationId) {
@@ -358,10 +362,10 @@ class DocumentationCitationSyncTest extends TestCase
         });
         $this->captureLogs();
 
-        $this->postJson('/api/documentations', [
+        $this->putJson("/api/documentations/{$id}", [
             'type' => $this->post, 'title' => '撞邊的文章', 'status' => Documentation::STATUS_PUBLISHED,
             'body' => self::body(['- 搶先的：https://example.com/race', '- 之後的：https://example.com/after']),
-        ])->assertCreated();
+        ])->assertOk();
 
         $log = collect($this->capturedLogs)->firstWhere('message', '文章引文：已同步。');
         $this->assertSame(['created_documents' => 2, 'attached' => 1, 'detached' => 0], Arr::only($log->context, ['created_documents', 'attached', 'detached']));
@@ -416,9 +420,9 @@ class DocumentationCitationSyncTest extends TestCase
     /** @param  list<string>  $sources */
     private function createArticle(array $sources, int $status): int
     {
-        return (int) $this->postJson('/api/documentations', [
+        return $this->createArticleDocument([
             'type' => $this->post, 'title' => '文章 '.bin2hex(random_bytes(3)), 'body' => self::body($sources), 'status' => $status,
-        ])->assertCreated()->json('data.id');
+        ]);
     }
 
     /**

@@ -7,6 +7,7 @@ use App\Models\Technique;
 use App\Rules\ForeignId;
 use App\Rules\RelationFitsLinkedScopes;
 use App\Rules\RelationIsNotDeprecated;
+use App\Rules\ScopeIsNotArticle;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 
@@ -54,13 +55,13 @@ class StoreDocumentationRequest extends FormRequest
     }
 
     /**
-     * 某個欄位另外要符合的規則；只收某一種文件的請求覆寫它。
+     * 某個欄位另外要符合的規則；文章的請求覆寫它（`AcceptsArticleInput`）。
      *
      * @return list<ValidationRule|string>
      */
     protected function extraRules(string $field): array
     {
-        return [];
+        return $field === 'type' ? [new ScopeIsNotArticle] : [];
     }
 
     /**

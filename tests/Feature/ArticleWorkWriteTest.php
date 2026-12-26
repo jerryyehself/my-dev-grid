@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\Concerns\CapturesSecurityEvents;
+use Tests\Concerns\CreatesArticleDocuments;
 use Tests\Concerns\MovesArticlesToWorks;
 use Tests\TestCase;
 
@@ -31,6 +32,7 @@ use Tests\TestCase;
 class ArticleWorkWriteTest extends TestCase
 {
     use CapturesSecurityEvents;
+    use CreatesArticleDocuments;
     use MovesArticlesToWorks;
     use RefreshDatabase;
 
@@ -132,7 +134,7 @@ class ArticleWorkWriteTest extends TestCase
     #[TestDox('同一串修改寫在作品上，跟寫在文件上再搬成作品，資料與讀取結果完全相同')]
     public function test_updating_a_work_reads_the_same_as_updating_a_document(array $steps): void
     {
-        $article = Documentation::findOrFail($this->postJson('/api/documentations', $this->payload())->assertCreated()->json('data.id'));
+        $article = Documentation::findOrFail($this->createArticleDocument($this->payload()));
         $deletes = $steps[0][0] === 'DELETE';
 
         $results = $this->bothWays(
@@ -173,7 +175,7 @@ class ArticleWorkWriteTest extends TestCase
         $payload = Arr::except($this->payload($fields), $without);
 
         $results = $this->bothWays(
-            fn () => $this->move(Documentation::findOrFail($this->postJson('/api/documentations', $payload)->assertCreated()->json('data.id')))->id,
+            fn () => $this->move(Documentation::findOrFail($this->createArticleDocument($payload)))->id,
             function () use ($payload) {
                 // 用掉一個文件的編號，被引用文件的編號才會跟另一邊相同
                 Documentation::factory()->create()->forceDelete();
@@ -329,7 +331,7 @@ class ArticleWorkWriteTest extends TestCase
     #[TestDox('還存成文件的文章，type 送 work 時存的仍是 post')]
     public function test_a_document_keeps_its_own_type(): void
     {
-        $id = $this->postJson('/api/documentations', $this->payload())->assertCreated()->json('data.id');
+        $id = $this->createArticleDocument($this->payload());
 
         $this->putJson("/api/articles/{$id}", $this->payload(['type' => $this->scope('work')]))->assertOk()->assertJsonPath('data.type', $this->post);
 
@@ -413,7 +415,7 @@ class ArticleWorkWriteTest extends TestCase
     {
         $target = $this->createWork();
         $work = $this->createWork();
-        $document = $this->postJson('/api/documentations', $this->payload())->assertCreated()->json('data.id');
+        $document = $this->createArticleDocument($this->payload());
         $payload = $this->payload(['implementations' => [['id' => $target->id, 'relation_id' => $this->relation('aboutProject')]]]);
 
         foreach ([['POST', '/api/articles'], ['PUT', "/api/articles/{$work->id}"], ['PUT', "/api/articles/{$document}"]] as [$method, $url]) {
@@ -466,7 +468,7 @@ class ArticleWorkWriteTest extends TestCase
     #[TestDox('抓引用標題的期間文章被刪除：回 404，什麼都不寫，不是 500')]
     public function test_an_article_deleted_while_titles_are_fetched_returns_404(bool $asWork): void
     {
-        $id = $asWork ? $this->createWork()->id : $this->postJson('/api/documentations', $this->payload())->assertCreated()->json('data.id');
+        $id = $asWork ? $this->createWork()->id : $this->createArticleDocument($this->payload());
         $documents = Documentation::count();
         $fetched = 0;
         $this->fakeCitationTitlePages(['example.com/*' => function () use ($id, $asWork, &$fetched) {
@@ -489,7 +491,7 @@ class ArticleWorkWriteTest extends TestCase
     #[TestDox('要刪除時文章剛被別的請求刪掉：回 404')]
     public function test_deleting_an_article_that_was_just_deleted_returns_404(bool $asWork): void
     {
-        $id = $asWork ? $this->createWork()->id : $this->postJson('/api/documentations', $this->payload())->assertCreated()->json('data.id');
+        $id = $asWork ? $this->createWork()->id : $this->createArticleDocument($this->payload());
         $table = $asWork ? 'implementations' : 'documentations';
         Gate::before(function () use ($id, $table) {
             DB::table($table)->where('id', $id)->update(['deleted_at' => '2026-01-01 00:00:00']);
@@ -524,7 +526,7 @@ class ArticleWorkWriteTest extends TestCase
     #[TestDox('同一份文件被兩種存法的文章引用時，任何一篇還公開它就公開')]
     public function test_a_document_cited_from_both_storages_stays_public(): void
     {
-        $document = $this->postJson('/api/documentations', $this->payload())->assertCreated()->json('data.id');
+        $document = $this->createArticleDocument($this->payload());
         $work = $this->createWork();
         $published = fn () => Documentation::whereNotNull('citation_key')->where('status', Documentation::STATUS_PUBLISHED)->count();
         $this->assertSame(2, Documentation::whereNotNull('citation_key')->count());
@@ -556,6 +558,38 @@ class ArticleWorkWriteTest extends TestCase
         $this->getJson("/api/articles/{$next}")->assertOk()->assertJsonPath('title', "文章 {$next}");
         $this->assertGreaterThan($id, Implementation::factory()->create()->id);
         $this->assertSame(0, Implementation::withTrashed()->whereKey([$next, $next + 1])->count());
+    }
+
+    #[TestDox('專案用引用的述詞連到文件，不會讓只被草稿引用的文件公開')]
+    public function test_a_project_link_does_not_publish_a_cited_document(): void
+    {
+        $work = $this->createWork(['status' => 0]);
+        $cited = Documentation::where('citation_key', 'example.com/one')->sole();
+        $this->projects['Site']->documentations()->attach($cited, ['relation_id' => $this->relation('documentReferencedBy')]);
+
+        // 內文有改才會重算
+        $this->putJson("/api/articles/{$work->id}", $this->payload(['status' => 0, 'body' => self::BODY."\n"]))->assertOk();
+
+        $this->assertFalse($cited->refresh()->isPublished());
+        $this->projects['Site']->delete();
+        $this->putJson("/api/articles/{$work->id}", $this->payload(['status' => 1, 'implementations' => []]))->assertOk();
+        $this->assertTrue($cited->refresh()->isPublished());
+    }
+
+    #[TestDox('從技術那一端改文章的連結，不標成手動指定；專案的照舊會標')]
+    public function test_article_links_set_from_a_technique_are_not_marked_manual(): void
+    {
+        $work = $this->createWork();
+        $technique = $this->techniques['Alpha'];
+        $links = array_map(fn (int $id) => ['id' => $id, 'relation_id' => $this->relation('usedBy')], [$work->id, $this->projects['Site']->id]);
+
+        $this->putJson("/api/techniques/{$technique->id}", ['type' => $technique->type, 'title' => 'Alpha', 'implementations' => $links])->assertOk();
+
+        $rows = DB::table('technique_implementation')->where('technique_id', $technique->id)->get()->keyBy('implementation_id');
+        // 兩條的述詞都真的改了，差別只在標記
+        $this->assertSame([$this->relation('usedBy'), $this->relation('usedBy')], [(int) $rows[$work->id]->relation_id, (int) $rows[$this->projects['Site']->id]->relation_id]);
+        $this->assertNull($rows[$work->id]->manually_set_at);
+        $this->assertNotNull($rows[$this->projects['Site']->id]->manually_set_at);
     }
 
     #[TestDox('技術或文件把讀到的實作原樣送回時，文章的連結與引用都還在；專案的連結照舊整份覆蓋')]

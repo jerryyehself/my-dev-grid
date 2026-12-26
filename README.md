@@ -131,7 +131,7 @@ php artisan test                        # 全套測試
 | `GET /api/relations/{id}/edges` | 一條述詞底下的邊，分頁 |
 | `GET /api/articles`、`GET /api/articles/{id}` | 文章，不管存在 `documentations` 還是已經改成作品（`article_contents`），欄位都一樣。部分文章有新舊兩個編號（`App\Services\ArticleIdMap`），兩個都查得到同一篇，回應的 `id` 是目前的編號 |
 | `POST/PUT/DELETE /api/articles` | 寫入文章（`App\Services\DocumentationWriter`）。新文章存成作品（`implementations` 加 `article_contents`），修改與刪除寫在那篇文章目前存放的地方。分類與述詞照文件的那一套送，存成作品時自動換成對應的（`App\Services\ArticlePredicates`）。只收文章，而且只認目前的編號。需要登入 |
-| `GET/POST/PUT/DELETE /api/documentations` | 文件／文章。`body` 欄位存 Markdown 原文。寫入需要登入 |
+| `GET/POST/PUT/DELETE /api/documentations` | 文件，含還存成文件的文章。`body` 欄位存 Markdown 原文。不能從這裡新增文章，要用 `/api/articles`。寫入需要登入 |
 | `GET/POST/PUT/DELETE /api/techniques` | 技術。寫入 API 已經有了（需要登入），但 `my-dev-grid-front` 還沒有管理畫面，實際資料靠 GitHub sync 自動 find-or-create，已知限制見 [`docs/tech-debt.md`](docs/tech-debt.md) |
 | `GET /api/techniques/{id}/links` | 一個技術的每一條連結（實作、文章、其他文件、其他技術），含讀取端點因為版本而略過的。需要登入 |
 | `GET /api/techniques/{id}/merge-preview` | 合併前列出會搬、會刪的連結與衝突，不寫資料，規則跟真的合併是同一套。需要登入 |
