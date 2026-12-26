@@ -4,6 +4,29 @@
 
 格式依循 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號依循[語意化版本](https://semver.org/lang/zh-TW/)。後端與前端（[`my-dev-grid-front`](https://github.com/jerryyehself/my-dev-grid-front)）各自獨立編版號。`v1.0.0` 是網站正式公開（移除 Cloudflare Access）的那一版，在那之前的內部版本都視為預發行，不逐版列出。
 
+## [1.8.0] - 2026-12-26
+
+### 新增
+
+- 新增文章的讀寫端點：`GET /api/articles`、`GET /api/articles/{article}`，以及需要登入的 `POST /api/articles`、`PUT`／`PATCH`／`DELETE /api/articles/{article}`。欄位跟 `/api/documentations` 裡的文章相同；文章目前仍存在原本的資料表，之後改存成作品、編號改變時，新舊編號都查得到同一篇。寫入只收文章分類、只認目前的編號；已經改存成作品的文章修改時回 409。匯入文章的回應多 `article_id`，連結時 `article_id` 與 `documentation_id` 擇一（#297、#298）。
+- 技術管理用的 API：`GET /api/techniques` 每筆多 `implementations_count`、`articles_count`（未登入時只數公開的實作與已發布的文章）；新增需要登入的 `GET /api/techniques/{technique}/links`（完整連結清單）與 `GET /api/techniques/{technique}/merge-preview`（合併預覽，不寫資料）（#291）。
+- 預設資料新增五對述詞（含反向共十條），給「文章也是作品」使用：`discussesTechnique`、`discussesProject`、`referencesDocument`、`referencesWork`、`influencesProject` 與各自的反向；只加述詞，不建任何連線（#293）。
+- 為文章改存成作品準備資料庫結構：新增空表 `article_contents`，`article_units` 新增可為 NULL 的 `implementation_id` 與 `(implementation_id, unit_id)` 唯一索引、`article_id` 改成可為 NULL（只做向下相容的新增，沒有回填）（#294）。
+
+### 變更
+
+- 同一個實作同時連到不分版本的技術（例如 Vue）與它的版本（Vue 3）時，`GET /api/graph`、最短路徑、首頁版面、實作清單與單一實作、單一技術列出的實作，只輸出版本那一條；資料庫的列不變。首頁版面部署後第一次讀取時重排。`GET /api/implementations/{id}` 的 `techniques` 因此可能比資料庫少，不要原樣送回 `PUT`（#288）。
+- 合併技術時，同一個技術只差版本的兩筆不能合併（合併與預覽都回 422）；舊技術在驗證之後才被刪掉時回 404（#291）。
+- GitHub 同步：某個語言在該專案不到 1,024 bytes 時，不建技術、不新增連結；既有連結不動，`Procfile` 不套門檻（#290）。
+- 關係圖、技術頁與各處計數認得改存成作品的文章：`/api/graph` 上這種文章是 `type: "implementation"`、`subtype: "work"`，單一技術另外列在 `articles`。目前還沒有文章搬移，既有回應的內容不受影響（#296）。
+- 匯入文章時，專案名稱只比對專案，不會連到標題相同的其他作品；只對到其他種類時，警告代碼從 `about_scope_mismatch` 變成 `about_not_found`（#298）。
+- 資料：保留作品編號 23–33 給之後要搬移的文章（資料 migration，只推流水號，不新增、不修改任何列）（#295）。
+- 升級 `phpseclib/phpseclib` 4.0.4 → 4.0.5、`league/commonmark` 2.10.12 → 2.11.4，修正已公布的弱點（只動 `composer.lock`）（#289）。
+
+### 修正
+
+- 清掉同步以前誤判語言留下的技術連結（資料 migration，最多刪 13 條「使用」連結，只處理列名的這幾條；後台指定過、有其他證據或已達 1 KB 的保留；刪掉的列先存進備份表。確認不了時整支停下來、什麼都不改，詳見上線 PR 的 Migration 一節）（#292）。
+
 ## [1.7.1] - 2026-12-21
 
 ### 變更
@@ -275,6 +298,7 @@ GitHub 同步
 - CORS 只放行前端網址，refresh、session、登出只接受 `Origin` 等於前端網址的請求（commit `38b9e19`, #70, #85）。
 - 升級 `league/commonmark` 至 2.10.3，修正兩個安全公告（#86）。
 
+[1.8.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.8.0
 [1.7.1]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.7.1
 [1.7.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.7.0
 [1.6.0]: https://github.com/jerryyehself/my-dev-grid/releases/tag/v1.6.0
