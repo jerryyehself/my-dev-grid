@@ -196,7 +196,7 @@ class ApiDocsTest extends TestCase
         $listing = $paths['/article-sources']['get']['responses'];
         $item = $listing['200']['content']['application/json']['schema']['properties']['items']['items'];
         $this->assertSame(
-            ['key', 'path', 'blob_sha', 'title', 'status', 'site_version', 'documentation_id', 'published', 'reason', 'reason_message', 'warnings', 'change_reason', 'paragraph_summary'],
+            ['key', 'path', 'blob_sha', 'title', 'status', 'site_version', 'documentation_id', 'article_id', 'published', 'reason', 'reason_message', 'warnings', 'change_reason', 'paragraph_summary'],
             array_keys($item['properties'])
         );
         // 兩個欄位都可以是 null；有值時是物件，欄位固定
@@ -209,7 +209,7 @@ class ApiDocsTest extends TestCase
 
         $import = $paths['/article-sources/import']['post']['responses'];
         $this->assertSame(
-            ['key', 'action', 'documentation_id', 'title', 'published', 'warnings'],
+            ['key', 'action', 'documentation_id', 'article_id', 'title', 'published', 'warnings'],
             array_keys($import['200']['content']['application/json']['schema']['properties']['data']['items']['properties'])
         );
         $this->assertArrayHasKey('409', $import);
