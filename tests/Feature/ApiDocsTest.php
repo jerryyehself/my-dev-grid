@@ -196,7 +196,7 @@ class ApiDocsTest extends TestCase
         $listing = $paths['/article-sources']['get']['responses'];
         $item = $listing['200']['content']['application/json']['schema']['properties']['items']['items'];
         $this->assertSame(
-            ['key', 'path', 'blob_sha', 'title', 'status', 'site_version', 'documentation_id', 'published', 'reason', 'reason_message', 'warnings', 'change_reason', 'paragraph_summary'],
+            ['key', 'path', 'blob_sha', 'title', 'status', 'site_version', 'documentation_id', 'article_id', 'published', 'reason', 'reason_message', 'warnings', 'change_reason', 'paragraph_summary'],
             array_keys($item['properties'])
         );
         // 兩個欄位都可以是 null；有值時是物件，欄位固定
@@ -209,7 +209,7 @@ class ApiDocsTest extends TestCase
 
         $import = $paths['/article-sources/import']['post']['responses'];
         $this->assertSame(
-            ['key', 'action', 'documentation_id', 'title', 'published', 'warnings'],
+            ['key', 'action', 'documentation_id', 'article_id', 'title', 'published', 'warnings'],
             array_keys($import['200']['content']['application/json']['schema']['properties']['data']['items']['properties'])
         );
         $this->assertArrayHasKey('409', $import);
@@ -241,6 +241,36 @@ class ApiDocsTest extends TestCase
         $this->assertSame('integer', $fields['id']['type']);
         $this->assertNotEmpty($fields['id']['description']);
         $this->assertSame(['string', 'null'], $fields['body']['type']);
+    }
+
+    #[TestDox('文章的寫入端點在文件中有完整的請求、回應與錯誤')]
+    public function test_article_writes_are_described()
+    {
+        $document = $this->document();
+        $operations = [
+            '201' => $document['paths']['/articles']['post'],
+            '200' => $document['paths']['/articles/{article}']['put'],
+        ];
+
+        foreach ($operations as $status => $operation) {
+            $response = $operation['responses'][$status]['content']['application/json']['schema']['properties'];
+            $this->assertSame('#/components/schemas/ArticleResource', $response['data']['$ref']);
+            $this->assertArrayHasKey('422', $operation['responses']);
+        }
+        foreach (['put', 'delete'] as $method) {
+            $operation = $document['paths']['/articles/{article}'][$method];
+            $this->assertSame('integer', $operation['parameters'][0]['schema']['type']);
+            $this->assertArrayHasKey('404', $operation['responses']);
+            $this->assertArrayHasKey('409', $operation['responses']);
+        }
+
+        // 請求的欄位跟文件端點同一套
+        foreach (['Store', 'Update'] as $mode) {
+            $this->assertSame(
+                $document['components']['schemas']["{$mode}DocumentationRequest"]['properties'],
+                $document['components']['schemas']["{$mode}ArticleRequest"]['properties'],
+            );
+        }
     }
 
     #[TestDox('文件中的錯誤回應採用 problem details')]

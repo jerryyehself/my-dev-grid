@@ -32,6 +32,15 @@ class ArticleIdMapTest extends TestCase
         $this->assertSame([], array_intersect(array_keys(ArticleIdMap::NEW_BY_OLD), ArticleIdMap::NEW_BY_OLD));
     }
 
+    #[TestDox('保留編號的 migration 寫死的兩段編號，跟對照表的新舊編號一致')]
+    public function test_the_reserve_ids_migration_covers_the_same_ids(): void
+    {
+        $migration = require __DIR__.'/../../database/migrations/2026_12_26_000000_reserve_implementation_ids_for_articles.php';
+
+        $this->assertSame(range(...$migration::ARTICLE_IDS), array_keys(ArticleIdMap::NEW_BY_OLD));
+        $this->assertSame(range(...$migration::RESERVED_IDS), array_values(ArticleIdMap::NEW_BY_OLD));
+    }
+
     /** @return iterable<string, array{int}> */
     public static function idsOutsideTheMap(): iterable
     {
