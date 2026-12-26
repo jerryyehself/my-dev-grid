@@ -23,18 +23,28 @@ use Illuminate\Support\Facades\Schema;
  *   `nomens` 只增不刪，語言統計讀取失敗或那個語言已經不在專案裡時，留下的是舊的大小。
  * - 最新一次同步在 MAX_AGE_DAYS 天內。同步每天跑，超過就是同步或影子紀錄壞了，大小可能已經過時。
  *
- * 每一條要全部符合才刪，任何一點確認不了就留著、記進 warning log 的 `kept`，不丟例外：
- * - 專案用 url、技術用 title（不分大小寫、版本留空）找，沒軟刪除而且剛好一筆。不寫死 id。技術不沿別名或「改用」往下找：
- *   Procfile 可能是 Heroku 的別名，跟過去會刪到 Heroku 那條；改名或合併過的技術找不到就留著。
- * - 這一對有 `usedBy` 的列，而且沒有任何一列是站主在後台指定過的（`manually_set_at` 有值）。
- * - `nomens` 裡這個專案沒有別的證據指到同一個技術（topic、套件清單、另一個語言名稱），不管是哪一次同步看到的。
- *   有的話這條邊就不只是語言誤判，而且刪了下次同步會照那個證據再建一條。
- * - 上面各原因自己的條件。
+ * 先把每一條都判斷完，再動手。每一條依序判斷，結果有四種：
+ * - 停下來（丟例外，列出所有停下來的項目，什麼都不改，這支 migration 也不算跑過）：資料庫有這些專案，資料卻對不上預期。
+ *   - 專案（url）或技術（title，不分大小寫、版本留空）找不到、或沒軟刪除的不只一筆。不寫死 id。技術不沿別名或「改用」
+ *     往下找：Procfile 可能是 Heroku 的別名，跟過去會刪到 Heroku 那條。
+ *   - 找不到述詞 `usedBy`。
+ *   - 原因是 SMALL，但沒有可用的大小（沒有記錄、是舊的、或最新一次同步太久以前）。
+ *   - 原因是 REPLACED，但專案沒有 Heroku 的 `usedBy`。
+ *   只記 log 就放行的話，migration 會被記成跑過，這幾條就永遠留著、也沒有人發現。
+ * - 留著：這條邊有理由存在，記進 info log 的 `kept`。
+ *   - 這一對有任何一列是站主在後台指定過的（`manually_set_at` 有值）。
+ *   - `nomens` 裡這個專案有別的證據指到同一個技術（topic、套件清單、另一個語言名稱），不管是哪一次同步看到的。
+ *     這條邊就不只是語言誤判，而且刪了下次同步會照那個證據再建一條。
+ *   - 原因是 SMALL，但現在已經有 1 KB 以上。
+ * - 已經不在：這一對沒有 `usedBy` 的列。目的已經達到，記進 info log 的 `absent`。
+ * - 刪掉：其他都符合的。
+ *
+ * 名單上的專案一個都沒有（全新的資料庫、測試環境）時什麼都不做。
  *
  * 刪掉之後同步不會建回來：Hack 被同步略過、Procfile 解析成 Heroku、不到 1 KB 的語言不新增邊。專案之後長到 1 KB 以上
  * 才會再連上，那時就是真的有用到。
  *
- * 可重跑：第二次執行時邊已經不在，什麼都不改。只刪邊，不刪技術節點。
+ * 可重跑：第二次執行時邊已經不在，什麼都不改，也不需要大小資料。只刪邊，不刪技術節點。
  * 刪掉的列整列記進 BACKUP（有東西要刪才建這張表）。`down()` 照它還原，只給本機與測試用；正式環境要還原的話，
  * 寫新的 migration 照備份表插回去，不跑 rollback。
  */
@@ -76,77 +86,119 @@ return new class extends Migration
 
     private const BACKUP = 'misdetected_edge_backups';
 
+    /** 每一條判斷的結果，見類別說明 */
+    private const STOP = 'stop';
+
+    private const KEEP = 'keep';
+
+    private const ABSENT = 'absent';
+
+    private const DELETE = 'delete';
+
     public function up(): void
     {
-        // 全新的資料庫沒有這些邊，不用記一整串 warning
-        if (! DB::table('technique_implementation')->exists()) {
+        $urls = array_unique(array_column(self::EDGES, 0));
+        if (! DB::table('implementations')->whereIn('url', $urls)->whereNull('deleted_at')->exists()) {
             return;
         }
 
         DB::transaction(function () {
-            $before = DB::table('technique_implementation')->count();
             $usedBy = $this->uniqueId('relations', 'name', 'usedBy');
             $latestSync = $this->latestUsableSync();
-            $deleted = [];
-            $kept = [];
+            $results = [self::STOP => [], self::KEEP => [], self::ABSENT => [], self::DELETE => []];
 
             foreach (self::EDGES as [$url, $title, $reason]) {
                 $label = basename($url)." → {$title}";
-                $decision = $usedBy === null ? '找不到述詞 usedBy' : $this->decide($url, $title, $reason, $usedBy, $latestSync);
-
-                if (is_string($decision)) {
-                    $kept[] = "{$label}（{$decision}）";
-
-                    continue;
-                }
-
-                $this->delete($decision, $label);
-                $deleted[] = $label;
+                [$result, $detail] = $this->decide($url, $title, $reason, $usedBy, $latestSync);
+                $results[$result][$label] = $detail;
             }
 
+            if ($results[self::STOP] !== []) {
+                throw new RuntimeException($this->stopMessage($results[self::STOP]));
+            }
+
+            $before = DB::table('technique_implementation')->count();
+            foreach ($results[self::DELETE] as $label => $edge) {
+                $this->delete($edge, $label);
+            }
             $after = DB::table('technique_implementation')->count();
-            if ($before - $after !== count($deleted)) {
-                throw new RuntimeException('預期刪 '.count($deleted).' 列，實際少了 '.($before - $after).' 列');
+
+            $expected = count($results[self::DELETE]);
+            if ($before - $after !== $expected) {
+                throw new RuntimeException("預期總共刪 {$expected} 列，實際少了 ".($before - $after).' 列');
             }
 
-            if ($kept !== []) {
-                Log::warning('資料修正：誤判的語言邊有幾條無法確認，沒有刪', ['kept' => $kept]);
-            }
-            Log::info('資料修正：刪掉誤判的語言邊', ['before' => $before, 'after' => $after, 'deleted' => $deleted]);
+            Log::info('資料修正：刪掉誤判的語言邊', [
+                'before' => $before,
+                'after' => $after,
+                'deleted' => array_keys($results[self::DELETE]),
+                'kept' => $this->lines($results[self::KEEP]),
+                'absent' => array_keys($results[self::ABSENT]),
+            ]);
         });
     }
 
-    /** @return object|string 可以刪的那一列；不能刪時是原因 */
-    private function decide(string $url, string $title, string $reason, int $usedBy, ?string $latestSync): object|string
+    /** @return array{0: string, 1: object|string|null} [結果, 要刪的那一列或原因]，規則見類別說明 */
+    private function decide(string $url, string $title, string $reason, ?int $usedBy, ?string $latestSync): array
     {
         $project = $this->uniqueId('implementations', 'url', $url);
+        if ($project === null) {
+            return [self::STOP, '專案找不到或不只一筆'];
+        }
         $technique = $this->techniqueId($title);
-        if ($project === null || $technique === null) {
-            return '專案或技術找不到或不只一筆';
+        if ($technique === null) {
+            return [self::STOP, '技術找不到或不只一筆'];
         }
 
         $rows = DB::table('technique_implementation')
             ->where(['implementation_id' => $project, 'technique_id' => $technique])
             ->get();
         if ($rows->whereNotNull('manually_set_at')->isNotEmpty()) {
-            return '在後台指定過';
+            return [self::KEEP, '在後台指定過'];
+        }
+        if ($usedBy === null) {
+            return [self::STOP, '找不到述詞 usedBy'];
         }
         $edge = $rows->first(fn (object $row) => (int) $row->relation_id === $usedBy);
         if ($edge === null) {
-            return '沒有 usedBy 的邊';
+            return [self::ABSENT, null];
         }
 
         if ($this->hasOtherEvidence($project, $technique, mb_strtolower($title))) {
-            return 'topic、套件清單或其他語言也指到這個技術';
+            return [self::KEEP, 'topic、套件清單或其他語言也指到這個技術'];
         }
 
-        $blocked = match ($reason) {
-            self::MISDETECTED => null,
-            self::REPLACED => $this->isUsedBy($project, self::REPLACEMENT, $usedBy) ? null : '專案沒有連到 '.self::REPLACEMENT,
-            self::SMALL => $this->whyNotSmall($project, mb_strtolower($title), $latestSync),
-        };
+        if ($reason === self::REPLACED && ! $this->isUsedBy($project, self::REPLACEMENT, $usedBy)) {
+            return [self::STOP, '專案沒有連到 '.self::REPLACEMENT];
+        }
+        if ($reason === self::SMALL) {
+            $bytes = $this->currentBytes($project, mb_strtolower($title), $latestSync);
+            if ($bytes === null) {
+                return [self::STOP, '沒有最近一次同步的大小'];
+            }
+            if ($bytes >= self::MIN_LANGUAGE_BYTES) {
+                return [self::KEEP, "有 {$bytes} bytes，不算太小"];
+            }
+        }
 
-        return $blocked ?? $edge;
+        return [self::DELETE, $edge];
+    }
+
+    /** @param  array<string, string>  $stopped  哪一條 => 原因 */
+    private function stopMessage(array $stopped): string
+    {
+        return '誤判的語言邊有 '.count($stopped).' 條無法確認，什麼都沒有改：'.implode('、', $this->lines($stopped)).'。'
+            .'先跑 `php artisan github:sync-repos`，確認同步成功、沒有錯誤，再重新部署。'
+            .'同步成功後仍然出現同一條，表示專案、技術或語言已經變了，要先改這支 migration 的名單。';
+    }
+
+    /**
+     * @param  array<string, string>  $reasons  哪一條 => 原因
+     * @return list<string>
+     */
+    private function lines(array $reasons): array
+    {
+        return array_map(fn (string $label, string $reason) => "{$label}（{$reason}）", array_keys($reasons), $reasons);
     }
 
     /** 最新一次同步的時間；沒有同步紀錄、或太舊時回 null */
@@ -157,8 +209,8 @@ return new class extends Migration
         return $latest !== null && now()->subDays(self::MAX_AGE_DAYS)->lte($latest) ? (string) $latest : null;
     }
 
-    /** @return string|null 確認不到 1 KB 時回 null；不然是不能刪的原因 */
-    private function whyNotSmall(int $project, string $language, ?string $latestSync): ?string
+    /** 最新一次同步記下的位元組數；沒有、或不是最新一次同步寫的回 null */
+    private function currentBytes(int $project, string $language, ?string $latestSync): ?int
     {
         $bytes = $latestSync === null ? null : DB::table('nomens')
             ->where([
@@ -170,11 +222,7 @@ return new class extends Migration
             ])
             ->value('weight');
 
-        if ($bytes === null) {
-            return '沒有最近一次同步的大小';
-        }
-
-        return (int) $bytes < self::MIN_LANGUAGE_BYTES ? null : "有 {$bytes} bytes，不算太小";
+        return $bytes === null ? null : (int) $bytes;
     }
 
     /** 除了這個語言名稱自己以外，這個專案還有沒有別的名稱指到同一個技術 */
