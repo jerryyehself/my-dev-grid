@@ -4,16 +4,19 @@ namespace App\Models;
 
 use App\Traits\ResolvesPositiveIntegerRouteKeys;
 use Database\Factories\TechniqueFactory;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Carbon;
 
 /**
  * @property Carbon|null $deprecated_at 停用時間，null 代表仍在使用（見 deprecate()）
  * @property-read string $label 顯示用的名稱（見 labelFrom()）
+ * @property-read int|null $articles_count 文章的連結數（見 scopeWithLinkCounts()）
  */
 class Technique extends Model
 {
@@ -76,6 +79,46 @@ class Technique extends Model
     public function implementations()
     {
         return $this->belongsToMany(Implementation::class, 'technique_implementation')->withPivot('relation_id', 'manually_set_at')->withTimestamps();
+    }
+
+    /**
+     * 談到這個技術、已經改存成作品的文章；還在 `documentations` 的文章在 `documentations()` 裡。
+     *
+     * `implementations()` 也包含它們（同一張連結表，合併與同步都要搬到），要列專案時另外加 `exceptArticles()`。
+     *
+     * @return BelongsToMany<Implementation, $this>
+     */
+    public function articleImplementations(): BelongsToMany
+    {
+        return $this->belongsToMany(Implementation::class, 'technique_implementation')
+            ->withPivot('relation_id', 'manually_set_at')->withTimestamps()
+            ->articles();
+    }
+
+    /**
+     * 清單要的兩個連結數：`implementations_count`（不含文章）與 `articles_count`（兩種存法的文章加起來）。
+     *
+     * 沒登入時只數公開的，跟分類的計數（`Scope::detailCounts()`）同一個做法：計數若把看不到的也算進去，
+     * 訪客拿它跟公開的清單一比，就知道少了幾個。
+     *
+     * @param  Builder<Technique>  $query
+     * @return Builder<Technique>
+     */
+    public function scopeWithLinkCounts(Builder $query): Builder
+    {
+        return $query->withCount([
+            'implementations' => fn ($implementations) => $implementations->visibleToViewer()->exceptArticles(),
+            'documentations as article_documentations_count' => fn ($documentations) => $documentations->visibleToViewer()->articles(),
+            'articleImplementations' => fn ($implementations) => $implementations->visibleToViewer(),
+        ]);
+    }
+
+    /** 文章的連結數；查詢沒有加 `withLinkCounts()` 時是 null。 */
+    protected function articlesCount(): Attribute
+    {
+        return Attribute::get(fn () => array_key_exists('article_documentations_count', $this->attributes)
+            ? (int) $this->attributes['article_documentations_count'] + (int) $this->attributes['article_implementations_count']
+            : null);
     }
 
     /**

@@ -47,6 +47,8 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
     private const ROUTES_THAT_SERIALIZE_THE_DOCUMENTATION = [
         'api/documentations',
         'api/documentations/{documentation}',
+        'api/articles',
+        'api/articles/{article}',
         'api/techniques/{technique}',
         'api/implementations/{implementation}',
         'api/relations/{relation}/edges',
@@ -55,7 +57,7 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
     ];
 
     /** 沒登入回 401 的 GET 路由。 */
-    private const SIGNED_IN_ONLY = ['api/user', 'api/article-sources'];
+    private const SIGNED_IN_ONLY = ['api/user', 'api/article-sources', 'api/techniques/{technique}/links', 'api/techniques/{technique}/merge-preview'];
 
     /**
      * 匯入用的來源清單：給登入的管理者看來源檔案的路徑與 slug 本來就是它的用途，
@@ -67,6 +69,8 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
 
     private Technique $technique;
 
+    private Technique $mergeTarget;
+
     private Implementation $implementation;
 
     private Relation $relation;
@@ -77,7 +81,8 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
     {
         parent::setUp();
 
-        $this->scope = Scope::factory()->create();
+        // 分類是 post 才算文章，文章的端點才會帶出它
+        $this->scope = Scope::factory()->create(['name' => 'post']);
         $this->relation = Relation::factory()->create(['subject_id' => $this->scope->id, 'object_id' => $this->scope->id]);
         $this->documentation = Documentation::factory()->withBody()->create([
             'type' => $this->scope->id,
@@ -86,6 +91,7 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
             ...self::SOURCE_VALUES,
         ]);
         $this->technique = Technique::factory()->create(['type' => $this->scope->id]);
+        $this->mergeTarget = Technique::factory()->create(['type' => $this->scope->id]);
         $this->implementation = Implementation::factory()->create(['type' => $this->scope->id, 'is_visible' => true]);
         $this->documentation->techniques()->attach($this->technique->id, ['relation_id' => $this->relation->id]);
         $this->documentation->implementations()->attach($this->implementation->id, ['relation_id' => $this->relation->id]);
@@ -206,8 +212,12 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
             'api/relations/{relation}/edges' => "/api/relations/{$this->relation->id}/edges?per_page=100",
             'api/documentations' => '/api/documentations',
             'api/documentations/{documentation}' => "/api/documentations/{$this->documentation->id}",
+            'api/articles' => '/api/articles',
+            'api/articles/{article}' => "/api/articles/{$this->documentation->id}",
             'api/techniques' => '/api/techniques',
             'api/techniques/{technique}' => "/api/techniques/{$this->technique->id}",
+            'api/techniques/{technique}/links' => "/api/techniques/{$this->technique->id}/links",
+            'api/techniques/{technique}/merge-preview' => "/api/techniques/{$this->technique->id}/merge-preview?replaced_by_id={$this->mergeTarget->id}",
             'api/implementations' => '/api/implementations',
             'api/implementations/{implementation}' => "/api/implementations/{$this->implementation->id}",
             'api/graph' => '/api/graph',

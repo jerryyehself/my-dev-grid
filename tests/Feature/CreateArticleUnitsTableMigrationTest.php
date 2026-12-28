@@ -67,7 +67,8 @@ class CreateArticleUnitsTableMigrationTest extends TestCase
     /** @return iterable<string, array{string}> */
     public static function requiredColumns(): iterable
     {
-        foreach (['article_id', 'role', 'content', 'content_hash'] as $column) {
+        // article_id 後來改成可為空（2026_12_26_000002），由 AddImplementationIdToArticleUnitsTableMigrationTest 檢查
+        foreach (['role', 'content', 'content_hash'] as $column) {
             yield $column => [$column];
         }
     }

@@ -41,7 +41,7 @@ class SaveReposDataServiceTest extends TestCase
                 ->push([]),
             'https://api.github.com/repos/acme/demo/languages' => Http::response([
                 'PHP' => 12345,
-                'Blade' => 234,
+                'Blade' => 2340,
             ]),
         ]);
     }

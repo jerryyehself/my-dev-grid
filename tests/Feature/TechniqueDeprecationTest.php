@@ -18,6 +18,7 @@ use Illuminate\Testing\TestResponse;
 use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\Concerns\CapturesSecurityEvents;
 use Tests\TestCase;
 
@@ -158,22 +159,56 @@ class TechniqueDeprecationTest extends TestCase
     public function test_merge_moves_documentation_links_and_entity_relations(): void
     {
         $vue = Technique::where('title', 'Vue')->whereNull('version')->sole();
-        $vue3 = Technique::where('title', 'Vue')->where('version', '3')->sole();
-        $selfLoop = EntityRelation::where(['subject_id' => $vue3->id, 'object_id' => $vue->id, 'relation_id' => $this->relationId('isVersionOf')])->sole();
+        $vueJs = Technique::create(['type' => $vue->type, 'title' => 'Vue.js']);
+        $selfLoop = EntityRelation::create(['entity_type' => 'technique', 'subject_id' => $vueJs->id, 'object_id' => $vue->id, 'relation_id' => $this->relationId('requires')]);
         $spa = Technique::create(['type' => Scope::where('name', 'packagetool')->value('id'), 'title' => 'SPA']);
-        $related = EntityRelation::create(['entity_type' => 'technique', 'subject_id' => $vue3->id, 'object_id' => $spa->id, 'relation_id' => $this->relationId('related')]);
+        $related = EntityRelation::create(['entity_type' => 'technique', 'subject_id' => $vueJs->id, 'object_id' => $spa->id, 'relation_id' => $this->relationId('related')]);
         $post = Documentation::factory()->create(['type' => Scope::where('name', 'post')->value('id')]);
-        $post->techniques()->attach($vue3->id, ['relation_id' => $this->relationId('about')]);
+        $post->techniques()->attach($vueJs->id, ['relation_id' => $this->relationId('about')]);
         $this->actingAsOwner();
 
-        $this->deprecation($vue3, ['deprecated' => true, 'replaced_by_id' => $vue->id])->assertOk();
+        $this->deprecation($vueJs, ['deprecated' => true, 'replaced_by_id' => $vue->id])->assertOk();
 
-        $this->assertNull(EntityRelation::find($selfLoop->id), 'Vue 3 isVersionOf Vue 合併後變成 Vue isVersionOf Vue，要刪掉');
+        $this->assertNull(EntityRelation::find($selfLoop->id), 'Vue.js requires Vue 合併後變成 Vue requires Vue，要刪掉');
         $related->refresh();
         $this->assertSame([min($vue->id, $spa->id), max($vue->id, $spa->id)], [$related->subject_id, $related->object_id]);
         $this->assertSame([$vue->id], $post->techniques()->pluck('techniques.id')->all());
-        // 正式名「Vue 3」跟 Vue 不同，寫成隱藏別名
-        $this->assertSame(['Vue 3'], ResLabel::where('res_id', $vue->id)->pluck('label')->all());
+        // 正式名「Vue.js」跟 Vue 不同，寫成隱藏別名
+        $this->assertSame(['Vue.js'], ResLabel::where('res_id', $vue->id)->pluck('label')->all());
+    }
+
+    #[TestDox('驗證之後、合併之前改用對象被改成另一個版本：鎖住重讀後擋下，什麼都不改')]
+    public function test_merge_rechecks_the_version_inside_the_transaction(): void
+    {
+        $staleHeroku = Technique::findOrFail($this->heroku->id);
+        DB::table('techniques')->where('id', $this->heroku->id)->update(['title' => 'Procfile', 'version' => '2']);
+
+        try {
+            app(TechniqueMerger::class)->merge($this->procfile, $staleHeroku);
+            $this->fail('只差版本，應該擋下');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('只差版本', $e->errors()['replaced_by_id'][0]);
+        }
+
+        $this->assertNull($this->procfile->fresh()->deprecated_at);
+        $this->assertCount(1, $this->implementationLinks($this->procfile));
+    }
+
+    #[TestDox('驗證之後、合併之前舊的技術被刪除：回 404，什麼都不改')]
+    public function test_merge_stops_when_the_old_technique_was_deleted(): void
+    {
+        $stale = Technique::findOrFail($this->procfile->id);
+        $this->procfile->delete();
+
+        try {
+            app(TechniqueMerger::class)->merge($stale, $this->heroku);
+            $this->fail('舊的技術已刪除，應該擋下');
+        } catch (HttpException $e) {
+            $this->assertSame(404, $e->getStatusCode());
+        }
+
+        $this->assertCount(1, $this->implementationLinks($this->procfile));
+        $this->assertSame(0, ResLabel::count());
     }
 
     private const EARLY = '2026-01-01 00:00:00';
@@ -244,6 +279,42 @@ class TechniqueDeprecationTest extends TestCase
         $this->assertNull(EntityRelation::find($removed->id));
         $this->assertSame(self::EARLY, DB::table('entity_relations')->where('id', $kept->id)->value('created_at'));
         $this->assertContains(['id' => $kept->id, 'created_at' => self::LATE], $this->mergeEvent()['updated_links']['entity_relations']);
+    }
+
+    #[TestDox('相關兩個方向各存一列時，第一列搬過去，第二列跟它重複而刪掉')]
+    public function test_merge_collapses_a_related_pair_stored_in_both_directions(): void
+    {
+        [$first, $second] = $this->relatedInBothDirections();
+        $this->actingAsOwner();
+
+        $this->deprecation($this->procfile, ['deprecated' => true, 'replaced_by_id' => $this->heroku->id])->assertOk();
+
+        $this->assertSame([$first->id], EntityRelation::whereIn('id', [$first->id, $second->id])->pluck('id')->all());
+    }
+
+    #[TestDox('兩列都跟留下來的同一列重複時，留下三列裡最早的 created_at')]
+    public function test_merge_keeps_the_earliest_created_at_of_several_duplicates(): void
+    {
+        [$first, $second, $dokku] = $this->relatedInBothDirections();
+        $kept = EntityRelation::create(['entity_type' => 'technique', 'subject_id' => $this->heroku->id, 'object_id' => $dokku->id, 'relation_id' => $this->relationId('related')]);
+        foreach ([[$first, self::EARLY], [$second, '2026-05-01 00:00:00'], [$kept, self::LATE]] as [$row, $createdAt]) {
+            DB::table('entity_relations')->where('id', $row->id)->update(['created_at' => $createdAt]);
+        }
+        $this->actingAsOwner();
+
+        $this->deprecation($this->procfile, ['deprecated' => true, 'replaced_by_id' => $this->heroku->id])->assertOk();
+
+        $this->assertSame([$kept->id], EntityRelation::whereIn('id', [$first->id, $second->id, $kept->id])->pluck('id')->all());
+        $this->assertSame(self::EARLY, DB::table('entity_relations')->where('id', $kept->id)->value('created_at'));
+    }
+
+    /** @return array{EntityRelation, EntityRelation, Technique} 直接寫進資料庫才會有的情況：Procfile 與 Dokku 相關，兩個方向各一列 */
+    private function relatedInBothDirections(): array
+    {
+        $dokku = Technique::create(['type' => $this->heroku->type, 'title' => 'Dokku']);
+        $edge = fn (Technique $a, Technique $b) => EntityRelation::create(['entity_type' => 'technique', 'subject_id' => $a->id, 'object_id' => $b->id, 'relation_id' => $this->relationId('related')]);
+
+        return [$edge($this->procfile, $dokku), $edge($dokku, $this->procfile), $dokku];
     }
 
     #[TestDox('改接的技術之間的邊，稽核紀錄記下原本的主詞與受詞；相關改接後兩端對調也還原得回來')]

@@ -160,7 +160,7 @@ final class HomeGraphLayoutCache
     }
 
     /**
-     * 三張連結表與 entity_relations 的每一列，轉成節點 id 的兩端。來源跟 `GraphController` 組邊的一樣，
+     * 三張連結表與 entity_relations 的每一列，轉成節點 id 的兩端。來源與取捨跟 `GraphController` 組邊的一樣，
      * 只是不載入述詞：排版只看兩端。
      *
      * @return iterable<array{0: string, 1: string}>
@@ -172,8 +172,14 @@ final class HomeGraphLayoutCache
             [DocumentationImplementationLink::class, 'documentation_id', 'documentation', 'implementation_id', 'implementation'],
             [TechniqueImplementationLink::class, 'technique_id', 'technique', 'implementation_id', 'implementation'],
         ];
+        $implied = ImpliedBaseTechniques::fromDatabase();
         foreach ($pivots as [$model, $sourceColumn, $sourceType, $targetColumn, $targetType]) {
-            foreach ($model::query()->toBase()->get([$sourceColumn, $targetColumn]) as $row) {
+            $rows = $model::query()->toBase()->get([$sourceColumn, $targetColumn]);
+            // 圖譜不畫的邊，排版也不算
+            if ($model === TechniqueImplementationLink::class) {
+                $rows = $implied->withoutImpliedLinks($rows);
+            }
+            foreach ($rows as $row) {
                 yield ["{$sourceType}-{$row->$sourceColumn}", "{$targetType}-{$row->$targetColumn}"];
             }
         }

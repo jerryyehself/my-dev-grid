@@ -87,7 +87,7 @@ class GitService
             'title' => $work['name'],
             'topics' => $work['topics'] ?? [],
             'languages' => array_keys($languageBytes),
-            // 各語言的位元組數，只有 nomens 的影子紀錄用（語言的證據門檻）；同步寫邊只看上面的 languages
+            // 各語言的位元組數：同步寫邊用來略過太小的語言，nomens 的影子紀錄用來算語言的證據門檻
             'language_bytes' => $languageBytes,
             // /user/repos 預設 affiliation 涵蓋 collaborator、organization_member，
             // 回傳的 repo 不保證都是 token 使用者自己 owner，所以 owner 是有意義的

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Scope;
 use App\Services\ArticleSourceService;
 use Closure;
@@ -10,6 +11,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -96,6 +98,9 @@ class ArticleSourceListingTest extends TestCase
             $items->map(fn (array $item) => [$item['status'], $item['documentation_id']])->sortKeys()->all(),
         );
 
+        // 文章還存在文件表時，兩個編號相同
+        $this->assertSame($items->pluck('documentation_id', 'path')->all(), $items->pluck('article_id', 'path')->all());
+
         $this->assertSame('new-post', $items['posts/new.md']['key']);
         $this->assertSame('新文章', $items['posts/new.md']['title']);
         $this->assertSame(self::blobSha(self::article('new-post', '新文章')), $items['posts/new.md']['blob_sha']);
@@ -106,6 +111,40 @@ class ArticleSourceListingTest extends TestCase
         $this->assertNotEmpty($items['posts/no-slug.md']['reason_message']);
         $this->assertNull($items['posts/removed.md']['blob_sha']);
         $this->assertNull($items['posts/new.md']['reason']);
+    }
+
+    #[TestDox('article_id 是文章目前的編號：搬成作品的是作品的編號，真的刪除的照舊，不是文章的是 null')]
+    public function test_article_id_is_the_current_id(): void
+    {
+        $files = ['moved' => 14, 'deleted' => 15, 'live' => 16, 'gone' => 17];
+        $this->publishSourceFiles([
+            ...collect($files)->mapWithKeys(fn (int $id, string $key) => ["{$key}.md" => self::article($key, $key)])->all(),
+            'reference.md' => self::article('reference', '參考資料'),
+        ]);
+        foreach ($files as $key => $id) {
+            $this->linked($key, "{$key}.md", str_repeat('1', 40), "內文。\n", ['id' => $id]);
+        }
+        // 14 搬成作品 25；15 真的刪掉了，另一個編號 26 是專案；17 搬成作品 28 之後，作品也刪掉了
+        foreach ([25, 26, 28] as $id) {
+            Implementation::factory()->create(['id' => $id]);
+        }
+        DB::table('article_contents')->insert([['implementation_id' => 25, 'body' => ''], ['implementation_id' => 28, 'body' => '']]);
+        Implementation::findOrFail(28)->delete();
+        foreach ([14, 15, 17] as $id) {
+            Documentation::findOrFail($id)->delete();
+        }
+        $reference = Documentation::factory()->create(['id' => 23, 'title' => '參考資料']);
+        $this->actingAsOwner();
+
+        $items = collect($this->getJson('/api/article-sources')->assertOk()->json('items'))->keyBy('path');
+
+        $this->assertSame([
+            'deleted.md' => [15, 15],
+            'gone.md' => [17, 17],
+            'live.md' => [16, 16],
+            'moved.md' => [14, 25],
+            'reference.md' => [$reference->id, null],
+        ], $items->map(fn (array $item) => [$item['documentation_id'], $item['article_id']])->sortKeys()->all());
     }
 
     /**

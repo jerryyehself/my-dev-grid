@@ -456,6 +456,57 @@ class RelationSeeder extends Seeder
         }
         $this->pairReverse($seeded['references'], $seeded['isReferencedBy']);
 
+        // 文章當成作品（Implementation，子分類 work）時用的述詞。about／aboutProject／references／influences
+        // 的主詞都限定 Documentation，作品掛不上去（RelationFitsLinkedScopes 會擋），所以另立五對：
+        // - discussesTechnique／techniqueDiscussedBy：作品談到技術。不用 projectAbout／subjectOfProject，
+        //   那一對的意思是「專案的程式裡沒有用到它」，文章沒有程式。借 schema.org about／subjectOf。
+        // - discussesProject／projectDiscussedBy：作品談到專案。詞條同上。
+        // - referencesDocument／documentReferencedBy：作品引用外部來源（文件）。借 DC Terms。
+        // - referencesWork／workReferencedBy：作品引用另一件作品。詞條同上，但受詞端分類不同、
+        //   連線放的表也不同，所以另立一對。
+        // - influencesProject／influencedByWork：作品的做法已經被專案採用；還在計畫中的不連。
+        //   借 W3C PROV-O，跟 influences／influencedBy 同一組詞條。
+        //
+        // 類號 12／21 接在 20（subjectOfProject）後面用 30；02／20 接在 30（isBasisFor）後面用 40。
+        // 22 只剩 70、80、90 三個整十號，放不下三對，所以從 70 起每次加 5。
+        // 放在最後面，既有述詞種出來的 id 不變。
+        $workPredicates = [
+            // [類號, 子類號, 名稱, 詞彙, 詞條, 說明]
+            ['21', '30', 'discussesTechnique', 'schema', 'about', 'schema.org about (https://schema.org/about) — the Implementation (a work, such as an article) discusses the Technique. It says nothing about whether any code uses it.'],
+            ['12', '30', 'techniqueDiscussedBy', 'schema', 'subjectOf', 'schema.org subjectOf (https://schema.org/subjectOf) — reverse of discussesTechnique.'],
+            ['22', '70', 'discussesProject', 'schema', 'about', 'schema.org about (https://schema.org/about) — the Implementation (a work, such as an article) discusses another Implementation (a project).'],
+            ['22', '75', 'projectDiscussedBy', 'schema', 'subjectOf', 'schema.org subjectOf (https://schema.org/subjectOf) — reverse of discussesProject.'],
+            ['20', '40', 'referencesDocument', 'dcterms', 'references', 'DC Terms dcterms:references — the Implementation (a work, such as an article) cites or points to a source held as a Documentation.'],
+            ['02', '40', 'documentReferencedBy', 'dcterms', 'isReferencedBy', 'DC Terms dcterms:isReferencedBy — reverse of referencesDocument.'],
+            ['22', '80', 'referencesWork', 'dcterms', 'references', 'DC Terms dcterms:references — the Implementation (a work) cites or points to another work, such as one article citing another.'],
+            ['22', '85', 'workReferencedBy', 'dcterms', 'isReferencedBy', 'DC Terms dcterms:isReferencedBy — reverse of referencesWork.'],
+            ['22', '90', 'influencesProject', 'prov', 'influenced', 'W3C PROV-O prov:influenced — the rules, practices or ideas of this work have been adopted into the Implementation (project). Link only once the adoption has landed, not while it is still planned.'],
+            ['22', '95', 'influencedByWork', 'prov', 'wasInfluencedBy', 'W3C PROV-O prov:wasInfluencedBy — reverse of influencesProject.'],
+        ];
+
+        foreach ($workPredicates as [$classNumber, $callNumber, $name, $sourceVocabulary, $sourceTerm, $note]) {
+            // 主詞、受詞的頂層分類由類號的兩碼決定，做法跟上面外部參考的述詞一樣
+            $subject = $leadScopes->firstWhere('class_number', "{$classNumber[0]}0");
+            $object = $leadScopes->firstWhere('class_number', "{$classNumber[1]}0");
+
+            $seeded[$name] = $this->relation([
+                'subject_id' => $subject->id,
+                'object_id' => $object->id,
+                'class_number' => $classNumber,
+                'call_number' => $callNumber,
+                'name' => $name,
+                'note' => $note,
+                'source_vocabulary' => $sourceVocabulary,
+                'source_term' => $sourceTerm,
+            ]);
+        }
+
+        $this->pairReverse($seeded['discussesTechnique'], $seeded['techniqueDiscussedBy']);
+        $this->pairReverse($seeded['discussesProject'], $seeded['projectDiscussedBy']);
+        $this->pairReverse($seeded['referencesDocument'], $seeded['documentReferencedBy']);
+        $this->pairReverse($seeded['referencesWork'], $seeded['workReferencedBy']);
+        $this->pairReverse($seeded['influencesProject'], $seeded['influencedByWork']);
+
         // $this->createRandomRelation($nonLeadScopes);
     }
 

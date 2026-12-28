@@ -47,7 +47,7 @@ class ImplementationTechniquePredicateApiTest extends TestCase
             'description' => null,
             'topics' => ['laravel'],
             'languages' => ['PHP'],
-            'language_bytes' => ['PHP' => 1000],
+            'language_bytes' => ['PHP' => 5000],
             'packages' => [],
             'package_versions' => [],
             'created_at' => '2026-06-15T00:00:00Z',

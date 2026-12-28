@@ -67,6 +67,11 @@
 | `accompanies`（對稱） | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 兩個獨立但相伴而生、共同組成同一個產品的 repo，例如前後端拆分 |
 | `precedes`／`succeeds` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 依建立時間前後相接的同性質練習專案 |
 | `isBasedOnProject`／`isBasisForProject` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 建置產物與它的來源專案；跟 `descendantOf` 不同，後者是同一個譜系的前後代（含 fork） |
+| `discussesTechnique`／`techniqueDiscussedBy` | 實際執行 ↔ 使用技術（`uses`／`usedBy`） | 作品（例如文章）談到某個技術，跟程式有沒有用到它無關 |
+| `documentReferencedBy`／`referencesDocument` | 文件 ↔ 實際執行（`documents`／`documentedBy`） | 作品（例如文章）引用某一份外部來源（當成文件） |
+| `discussesProject`／`projectDiscussedBy` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 作品（例如文章）談到某個專案 |
+| `referencesWork`／`workReferencedBy` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 作品引用另一件作品，例如文章引用另一篇文章 |
+| `influencesProject`／`influencedByWork` | 實際執行 ↔ 實際執行（`descendantOf`／`ancestorOf`） | 作品的做法已經被專案採用；還在計畫中的不連 |
 
 文件 ↔ 文件的 `references`／`isReferencedBy` 是文章與它來源節裡列的外部來源：文章 `references` 被引用的那一頁。
 
@@ -115,7 +120,7 @@ php artisan test                        # 全套測試
 
 ## API
 
-讀（`index` / `show`）完全公開，寫（`store` / `update` / `destroy`）收斂到 `auth:sanctum`，實際擋權邏輯在 `app/Policies`。路由定義見 `routes/api.php`。
+讀（`index` / `show`）完全公開（表中註明需要登入的除外），寫（`store` / `update` / `destroy`）收斂到 `auth:sanctum`，實際擋權邏輯在 `app/Policies`。路由定義見 `routes/api.php`。
 
 | 端點 | 說明 |
 | --- | --- |
@@ -124,8 +129,12 @@ php artisan test                        # 全套測試
 | `GET/POST/PUT/DELETE /api/scopes` | 階層分類號。三族：`0000` Documentation、`1000` Technique、`2000` Implementation。寫入需要登入 |
 | `GET/POST/PUT/DELETE /api/relations` | 述詞。15 條全部成對可逆，`reverse_id` 互指；被任何邊引用後大部分欄位鎖定唯讀（僅 `note` 可改）。寫入需要登入 |
 | `GET /api/relations/{id}/edges` | 一條述詞底下的邊，分頁 |
+| `GET /api/articles`、`GET /api/articles/{id}` | 文章，不管存在 `documentations` 還是已經改成作品（`article_contents`），欄位都一樣。部分文章有新舊兩個編號（`App\Services\ArticleIdMap`），兩個都查得到同一篇，回應的 `id` 是目前的編號 |
+| `POST/PUT/DELETE /api/articles` | 寫入文章，目前仍存在 `documentations`，驗證與連帶動作跟 `/api/documentations` 相同（`App\Services\DocumentationWriter`），但只收文章，而且只認目前的編號。需要登入 |
 | `GET/POST/PUT/DELETE /api/documentations` | 文件／文章。`body` 欄位存 Markdown 原文。寫入需要登入 |
 | `GET/POST/PUT/DELETE /api/techniques` | 技術。寫入 API 已經有了（需要登入），但 `my-dev-grid-front` 還沒有管理畫面，實際資料靠 GitHub sync 自動 find-or-create，已知限制見 [`docs/tech-debt.md`](docs/tech-debt.md) |
+| `GET /api/techniques/{id}/links` | 一個技術的每一條連結（實作、文章、其他文件、其他技術），含讀取端點因為版本而略過的。需要登入 |
+| `GET /api/techniques/{id}/merge-preview` | 合併前列出會搬、會刪的連結與衝突，不寫資料，規則跟真的合併是同一套。需要登入 |
 | `GET/POST/PUT/DELETE /api/implementations` | 實作／專案。同上 |
 
 ### 認證

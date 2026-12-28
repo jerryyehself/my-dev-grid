@@ -27,8 +27,14 @@ class TechniquePolicy
         return $user !== null;
     }
 
-    // 停用、合併、取消停用：跟 update／delete 同一個判斷。
+    // 停用、合併（含預覽）、取消停用：跟 update／delete 同一個判斷。
     public function deprecate(?User $user, Technique $technique): bool
+    {
+        return $user !== null;
+    }
+
+    // 完整的連結清單含草稿與不公開的專案，讀取也只給登入的人。
+    public function viewLinks(?User $user, Technique $technique): bool
     {
         return $user !== null;
     }

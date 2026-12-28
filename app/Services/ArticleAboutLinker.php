@@ -6,7 +6,9 @@ use App\Logging\AdminAudit;
 use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Relation;
+use App\Models\Scope;
 use App\Models\Technique;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
@@ -25,7 +27,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
  * - 名稱對不上、對上不只一筆、分類不符述詞，都只回警告，不自動建立技術或專案，也不猜。
  *
  * 名稱比對不分大小寫：技術比對顯示名稱（`Technique::labelFrom()`，有版本是「Vue 3」，沒有是「Vue」），
- * 專案比對 `title`。技術與專案都沒有 slug 欄位，所以只認名稱。
+ * 專案比對 `title`。技術與專案都沒有 slug 欄位，所以只認名稱。專案只比對分類是 `project`（含子分類）的實作，
+ * 跟 `NomenResolver` 一致：實作裡也有別種作品（例如文章），標題剛好相同時不能連過去，也不能讓專案變成「對上不只一筆」。
  *
  * 對到已停用的技術時，沿「改用」連到仍在使用的那一筆（`Technique::inUse()`），合併掉的舊名照樣連得上；
  * 停用而找不到可用改用對象的不當候選，名稱只對到這種技術時回警告、不建立連結。
@@ -75,7 +78,7 @@ final class ArticleAboutLinker
 
             $ancestry ??= ScopeAncestry::fromDatabase();
             $link = $kind === 'technique' ? $documentation->techniques() : $documentation->implementations();
-            $candidates = $this->candidates($kind);
+            $candidates = $this->candidates($kind, $ancestry);
             $linked = array_flip($link->pluck($link->getRelated()->getQualifiedKeyName())->all());
 
             $attach = [];
@@ -113,9 +116,9 @@ final class ArticleAboutLinker
      *
      * @return array<string, list<Model>>
      */
-    private function candidates(string $kind): array
+    private function candidates(string $kind, ScopeAncestry $ancestry): array
     {
-        $models = $kind === 'technique' ? Technique::all(['id', 'type', 'title', 'version', 'deprecated_at', 'replaced_by_id']) : Implementation::all(['id', 'type', 'title']);
+        $models = $kind === 'technique' ? Technique::all(['id', 'type', 'title', 'version', 'deprecated_at', 'replaced_by_id']) : $this->projects($ancestry);
 
         $byName = [];
         foreach ($models as $model) {
@@ -124,6 +127,15 @@ final class ArticleAboutLinker
         }
 
         return $byName;
+    }
+
+    /** @return Collection<int, Implementation> 沒有 `project` 分類時是空的 */
+    private function projects(ScopeAncestry $ancestry): Collection
+    {
+        $project = (int) Scope::where('name', 'project')->orderBy('id')->value('id');
+
+        return Implementation::all(['id', 'type', 'title'])
+            ->filter(fn (Implementation $implementation) => $ancestry->matches($this->type($implementation), $project));
     }
 
     /**

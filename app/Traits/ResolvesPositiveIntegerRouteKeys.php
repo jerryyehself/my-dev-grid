@@ -32,7 +32,7 @@ trait ResolvesPositiveIntegerRouteKeys
     {
         $field ??= $this->getRouteKeyName();
 
-        if ($field === $this->getKeyName() && ! $this->isPositiveBigint($value)) {
+        if ($field === $this->getKeyName() && ! self::isPositiveBigint($value)) {
             return $query->whereRaw('1 = 0');
         }
 
@@ -41,8 +41,10 @@ trait ResolvesPositiveIntegerRouteKeys
 
     /**
      * 十進位、沒有正負號與前導零、不超過 PHP 的整數上限（64 位元系統上就是 bigint 的上限）。
+     *
+     * 公開給不能用路由模型綁定的地方用同一套判斷（`ArticleReader::find()`）。
      */
-    private function isPositiveBigint(mixed $value): bool
+    public static function isPositiveBigint(mixed $value): bool
     {
         if (is_int($value)) {
             return $value > 0;

@@ -288,7 +288,7 @@ class ArticleSourceAboutRelationsTest extends TestCase
     }
 
     #[DataProvider('kinds')]
-    #[TestDox('技術、專案的分類不在述詞規定的分類底下時警告，不建立連結')]
+    #[TestDox('技術的分類不在述詞規定的分類底下、名稱對到的實作不是專案時警告，不建立連結')]
     public function test_target_outside_the_predicate_scope_is_not_linked(string $kind): void
     {
         [$field, $table, $column] = self::KINDS[$kind];
@@ -299,8 +299,33 @@ class ArticleSourceAboutRelationsTest extends TestCase
 
         $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
 
-        $response->assertJsonPath('data.0.warnings.0.code', 'about_scope_mismatch');
+        // 專案只比對專案，分類不對的實作一開始就不是候選
+        $response->assertJsonPath('data.0.warnings.0.code', $kind === 'technique' ? 'about_scope_mismatch' : 'about_not_found');
         $this->assertSame([], $this->links($table, $column, $response->json('data.0.documentation_id')));
+    }
+
+    #[TestDox('專案名稱只比對專案：同名的作品（例如文章）不會被連到，也不會讓專案變成對上不只一筆')]
+    public function test_project_names_only_match_projects(): void
+    {
+        $work = Scope::where('name', 'work')->value('id');
+        $project = Scope::where('name', 'project')->value('id');
+        $this->target('project', 'Shared', $work);
+        $shared = $this->target('project', 'Shared', $project);
+        // 專案底下的子分類也算專案
+        $nested = $this->target('project', 'Nested', Scope::factory()->create(['parent_class' => $project])->id);
+        $this->target('project', 'OnlyWork', $work);
+        $content = self::article('post-a', '文章', extra: ['about_projects' => '[Shared, Nested, OnlyWork]']);
+        $commit = $this->publishSourceFiles(['a.md' => $content]);
+        $this->actingAsOwner();
+
+        $response = $this->import([$this->item('post-a', $content, 'create')], $commit)->assertOk();
+
+        $this->assertSame(['about_not_found'], $response->json('data.0.warnings.*.code'));
+        $this->assertStringContainsString('OnlyWork', $response->json('data.0.warnings.0.message'));
+        $this->assertEqualsCanonicalizing(
+            [$shared->id, $nested->id],
+            array_keys($this->links('documentation_implementation', 'implementation_id', $response->json('data.0.documentation_id'))),
+        );
     }
 
     #[TestDox('文章自己的分類不在 Documentation 底下（後台改過）時警告，不建立連結')]

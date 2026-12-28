@@ -22,7 +22,7 @@ class StoreDocumentationRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'type' => ['required', ...ForeignId::rules('scopes')],
+            'type' => ['required', ...ForeignId::rules('scopes'), ...$this->typeRules()],
             'title' => 'required|string|max:255',
             // 只收 http／https：這個欄位會被當成可點的連結輸出，不限 scheme 的話
             // javascript:、data: 這類網址存進來，點下去就可能在瀏覽器裡執行
@@ -57,5 +57,15 @@ class StoreDocumentationRequest extends FormRequest
                 new RelationIsNotDeprecated(null, 'implementations'),
             ],
         ];
+    }
+
+    /**
+     * 分類另外要符合的規則；只收某一種文件的請求覆寫它。
+     *
+     * @return list<ValidationRule>
+     */
+    protected function typeRules(): array
+    {
+        return [];
     }
 }

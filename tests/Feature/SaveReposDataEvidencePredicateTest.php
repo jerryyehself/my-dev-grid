@@ -51,7 +51,7 @@ class SaveReposDataEvidencePredicateTest extends TestCase
             'description' => null,
             'topics' => $topics,
             'languages' => $languages,
-            'language_bytes' => array_fill_keys($languages, 1000),
+            'language_bytes' => array_fill_keys($languages, 5000),
             'packages' => $packages,
             'package_versions' => $versions,
             'created_at' => '2026-06-15T00:00:00Z',

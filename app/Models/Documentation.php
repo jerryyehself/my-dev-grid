@@ -113,9 +113,23 @@ class Documentation extends Model
     /** 這個分類 id 是不是文章的分類（最小 id 的 `post`）。 */
     public static function isArticleType(mixed $type): bool
     {
-        $post = Scope::where('name', 'post')->orderBy('id')->first();
+        $post = self::articleTypeId();
 
-        return $post !== null && $type !== null && (int) $type === $post->id;
+        return $post !== null && $type !== null && (int) $type === $post;
+    }
+
+    /** 文章的分類 id；沒有 `post` 分類時是 null。一次判斷很多筆文件時先取一次，不要逐筆呼叫 isArticleType()。 */
+    public static function articleTypeId(): ?int
+    {
+        $id = Scope::where('name', 'post')->orderBy('id')->value('id');
+
+        return $id === null ? null : (int) $id;
+    }
+
+    /** 只留文章，條件跟 `isArticle()` 一致。 */
+    public function scopeArticles(Builder $query): Builder
+    {
+        return $query->whereIn($query->qualifyColumn('type'), array_filter([self::articleTypeId()]));
     }
 
     public function scope()

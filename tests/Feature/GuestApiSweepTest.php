@@ -53,8 +53,11 @@ class GuestApiSweepTest extends TestCase
     /** 看得到的列的標記。掃描結束後每一個都要出現在某個訪客回應裡，證明夾具有被讀到。 */
     private const LIVE_MARKERS = [
         'documentation' => 'sweep-live-documentation',
+        'article' => 'sweep-live-article',
+        'article body kept as a work' => 'sweep-live-work-body',
         'technique' => 'sweep-live-technique',
         'implementation' => 'sweep-live-implementation',
+        'article stored as a work' => 'sweep-live-article-work',
         'scope' => 'sweep-live-scope',
         'scope under a deleted parent' => 'sweep-live-orphaned-scope',
         'relation' => 'sweep-live-relation',
@@ -65,7 +68,14 @@ class GuestApiSweepTest extends TestCase
         'draft documentation' => 'sweep-draft-documentation',
         'null-status documentation' => 'sweep-nullstatus-documentation',
         'hidden implementation' => 'sweep-hidden-implementation',
+        'draft article stored as a work' => 'sweep-draft-article-work',
+        'deleted article stored as a work' => 'sweep-deleted-article-work',
         'deleted documentation' => 'sweep-deleted-documentation',
+        'draft article' => 'sweep-draft-article',
+        'null-status article' => 'sweep-nullstatus-article',
+        'deleted article' => 'sweep-deleted-article',
+        'hidden work article' => 'sweep-hidden-work-article',
+        'deleted work article' => 'sweep-deleted-work-article',
         'deleted technique' => 'sweep-deleted-technique',
         'deleted implementation' => 'sweep-deleted-implementation',
         'deleted scope' => 'sweep-deleted-scope',
@@ -139,6 +149,14 @@ class GuestApiSweepTest extends TestCase
             'PATCH api/documentations/{documentation}' => self::auth(),
             'DELETE api/documentations/{documentation}' => self::auth(),
 
+            // 文章：可能還在文件表，也可能已經改成作品
+            'GET api/articles' => self::publicRead('草稿與不公開的文章只給登入的人看。'),
+            'GET api/articles/{article}' => self::publicRead('草稿與不公開的文章對訪客等同不存在。'),
+            'POST api/articles' => self::auth(),
+            'PUT api/articles/{article}' => self::auth(),
+            'PATCH api/articles/{article}' => self::auth(),
+            'DELETE api/articles/{article}' => self::auth(),
+
             // 技術
             'GET api/techniques' => self::publicRead(),
             'GET api/techniques/{technique}' => self::publicRead(),
@@ -147,6 +165,8 @@ class GuestApiSweepTest extends TestCase
             'PATCH api/techniques/{technique}' => self::auth(),
             'DELETE api/techniques/{technique}' => self::auth(),
             'PATCH api/techniques/{technique}/deprecation' => self::auth('停用、合併與取消停用，沒登入一律 401。'),
+            'GET api/techniques/{technique}/links' => self::auth('完整的連結清單，含草稿與不公開的專案，只給登入的人看。'),
+            'GET api/techniques/{technique}/merge-preview' => self::auth('合併前的預覽，列出的連結含草稿與不公開的專案，只給登入的人看。'),
             'PUT api/techniques/{technique}/broader/{broader}' => self::auth('新增技術之間的上下位，沒登入一律 401。'),
             'DELETE api/techniques/{technique}/broader/{broader}' => self::auth('刪除技術之間的上下位，沒登入一律 401。'),
             'PUT api/techniques/{technique}/related/{related}' => self::auth('標記兩個技術相關，沒登入一律 401。'),
@@ -319,6 +339,14 @@ class GuestApiSweepTest extends TestCase
         $this->assertStringContainsString(self::HIDDEN_MARKERS['draft documentation'], $documentations);
         $this->assertStringContainsString(self::HIDDEN_MARKERS['null-status documentation'], $documentations);
         $this->assertStringNotContainsString(self::HIDDEN_MARKERS['deleted documentation'], $documentations);
+
+        $articles = $this->getJson('/api/articles')->assertOk()->getContent();
+        foreach (['draft article', 'null-status article', 'hidden work article'] as $name) {
+            $this->assertStringContainsString(self::HIDDEN_MARKERS[$name], $articles);
+        }
+        foreach (['deleted article', 'deleted work article'] as $name) {
+            $this->assertStringNotContainsString(self::HIDDEN_MARKERS[$name], $articles);
+        }
 
         $implementations = $this->getJson('/api/implementations')->assertOk()->getContent();
         $this->assertStringContainsString(self::HIDDEN_MARKERS['hidden implementation'], $implementations);
@@ -506,6 +534,16 @@ class GuestApiSweepTest extends TestCase
         $hiddenImplementation = $this->makeImplementation($scope, self::HIDDEN_MARKERS['hidden implementation'], ['is_visible' => false]);
         $deletedImplementation = $this->makeImplementation($scope, self::HIDDEN_MARKERS['deleted implementation']);
 
+        // 改存成作品的文章：公開、草稿、已刪除各一篇，放在別的分類，不影響上面那個分類的筆數
+        $article = $this->makeArticleWork($parentScope, self::LIVE_MARKERS['article stored as a work']);
+        $draftArticle = $this->makeArticleWork($parentScope, self::HIDDEN_MARKERS['draft article stored as a work'], ['is_visible' => false]);
+        $deletedArticle = $this->makeArticleWork($parentScope, self::HIDDEN_MARKERS['deleted article stored as a work']);
+        foreach ([$article, $draftArticle, $deletedArticle] as $work) {
+            $work->documentations()->attach($documentation->id, ['relation_id' => $relation->id]);
+            $work->techniques()->attach($technique->id, ['relation_id' => $relation->id]);
+            EntityRelation::create(['entity_type' => 'implementation', 'subject_id' => $work->id, 'object_id' => $implementation->id, 'relation_id' => $relation->id]);
+        }
+
         // 看得到的三列之間只連一條（文件與技術），用來確認邊本身是看得到的；
         // 另一條用已刪除的述詞連，看述詞名稱會不會從邊帶出來。
         $documentation->techniques()->attach($technique->id, ['relation_id' => $relation->id]);
@@ -541,11 +579,13 @@ class GuestApiSweepTest extends TestCase
         $deletedDocumentation->delete();
         $deletedTechnique->delete();
         $deletedImplementation->delete();
+        $deletedArticle->delete();
         $deletedScope->delete();
         $deletedTopLevelScope->delete();
         $deletedRelation->delete();
 
         $this->ids = [
+            'article' => $this->seedArticles($technique, $implementation, $hiddenImplementation, $relation),
             'documentation' => [
                 'live' => $documentation->id,
                 'draft' => $draft->id,
@@ -557,6 +597,9 @@ class GuestApiSweepTest extends TestCase
                 'live' => $implementation->id,
                 'hidden' => $hiddenImplementation->id,
                 'deleted' => $deletedImplementation->id,
+                'article' => $article->id,
+                'draft article' => $draftArticle->id,
+                'deleted article' => $deletedArticle->id,
             ],
             'scope' => [
                 'live' => $scope->id,
@@ -567,6 +610,55 @@ class GuestApiSweepTest extends TestCase
             ],
             'relation' => ['live' => $relation->id, 'deleted' => $deletedRelation->id],
         ];
+    }
+
+    /**
+     * 文章兩種存放方式各備齊看得到、看不到、已刪除的列，都連到看不到的專案。
+     *
+     * id 自己給、互不相同：文章端點用編號同時找兩張表，流水號剛好相同的話，其中一篇會被另一篇擋住而沒掃到。
+     *
+     * @return array<string, int>
+     */
+    private function seedArticles(Technique $technique, Implementation $visible, Implementation $hidden, Relation $relation): array
+    {
+        $post = Scope::factory()->create(['class_number' => 82, 'call_number' => '01', 'name' => 'post']);
+        $work = Scope::factory()->create(['class_number' => 82, 'call_number' => '02', 'name' => 'work']);
+
+        $documentations = [
+            'live' => [9001, self::LIVE_MARKERS['article'], 1],
+            'draft' => [9002, self::HIDDEN_MARKERS['draft article'], 0],
+            'null status' => [9003, self::HIDDEN_MARKERS['null-status article'], null],
+            'deleted' => [9004, self::HIDDEN_MARKERS['deleted article'], 1],
+        ];
+        foreach ($documentations as $variant => [$id, $marker, $status]) {
+            $article = $this->makeDocumentation($post, $marker, ['id' => $id, 'status' => $status]);
+            $article->techniques()->attach($technique->id, ['relation_id' => $relation->id]);
+            $article->implementations()->attach([$visible->id, $hidden->id], ['relation_id' => $relation->id]);
+            if ($variant === 'deleted') {
+                $article->delete();
+            }
+        }
+
+        $works = [
+            'live work' => [9011, 'sweep-live-work', self::LIVE_MARKERS['article body kept as a work'], true],
+            'hidden work' => [9012, self::HIDDEN_MARKERS['hidden work article'], self::HIDDEN_MARKERS['hidden work article'], false],
+            'deleted work' => [9013, self::HIDDEN_MARKERS['deleted work article'], self::HIDDEN_MARKERS['deleted work article'], true],
+        ];
+        foreach ($works as $variant => [$id, $marker, $body, $isVisible]) {
+            $article = $this->makeImplementation($work, $marker, ['id' => $id, 'is_visible' => $isVisible]);
+            $article->articleContent()->create(['body' => $body]);
+            $article->techniques()->attach($technique->id, ['relation_id' => $relation->id]);
+            foreach ([$visible, $hidden] as $project) {
+                EntityRelation::create([
+                    'entity_type' => 'implementation', 'subject_id' => $id, 'object_id' => $project->id, 'relation_id' => $relation->id,
+                ]);
+            }
+            if ($variant === 'deleted work') {
+                $article->delete();
+            }
+        }
+
+        return array_map(fn (array $row) => $row[0], [...$documentations, ...$works]);
     }
 
     private function makeRelation(Scope $scope, string $marker, string $classNumber, ?int $reverseId = null): Relation
@@ -617,6 +709,19 @@ class GuestApiSweepTest extends TestCase
             'is_visible' => true,
             ...$overrides,
         ]);
+    }
+
+    /**
+     * 文章改存成作品之後的樣子：實作加上一列文章內容，內文也帶標記。
+     *
+     * @param  array<string, mixed>  $overrides
+     */
+    private function makeArticleWork(Scope $scope, string $marker, array $overrides = []): Implementation
+    {
+        $article = $this->makeImplementation($scope, $marker, $overrides);
+        $article->articleContent()->create(['body' => $marker]);
+
+        return $article;
     }
 
     /**

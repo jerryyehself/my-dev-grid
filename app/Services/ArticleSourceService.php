@@ -101,6 +101,7 @@ final class ArticleSourceService
         private readonly ArticleUnitSync $unitSync,
         private readonly ArticleCitationLinker $citationLinker,
         private readonly ArticleChangeSummary $changeSummary,
+        private readonly ArticleReader $articleReader,
     ) {}
 
     /**
@@ -122,18 +123,20 @@ final class ArticleSourceService
             array_filter($entries, fn (array $entry) => in_array($entry['status'], [self::STATUS_CHANGED, self::STATUS_CONFLICT], true)),
         )));
 
+        $articleIds = $this->articleReader->currentIds(collect(array_column($entries, 'row'))->filter());
+
         return [
             'repo' => $config['repo'],
             'commit_sha' => $commit['sha'],
             'fetched_at' => date('Y-m-d H:i:s', $fetchedAt),
-            'items' => array_map(fn (array $entry) => $this->present($entry, $changes[$entry['row']?->id] ?? null), $entries),
+            'items' => array_map(fn (array $entry) => $this->present($entry, $articleIds, $changes[$entry['row']?->id] ?? null), $entries),
         ];
     }
 
     /**
      * 照清單上的選擇匯入。全部檢查過才寫入，任何一項不行就整批不寫。
      *
-     * @param  list<array{key: string, expected_blob_sha: string, action: string, documentation_id?: int|string|null, overwrite_site_edits?: bool|null, expected_site_version?: string|null, confirm_unverified_base?: string|null}>  $requested
+     * @param  list<array{key: string, expected_blob_sha: string, action: string, documentation_id?: int|string|null, article_id?: int|string|null, overwrite_site_edits?: bool|null, expected_site_version?: string|null, confirm_unverified_base?: string|null}>  $requested
      * @return list<array<string, mixed>>
      *
      * @throws ArticleSourceException 清單過期、狀態變了、站上已經匯入較新的版本、判斷不出先後而沒有確認（409）或 GitHub 出錯（5xx）
@@ -205,10 +208,13 @@ final class ArticleSourceService
             );
         }
 
+        $articleIds = $this->articleReader->currentIds(collect(array_column($results, 'documentation')));
+
         return array_map(fn (array $result) => [
             'key' => $result['key'],
             'action' => $result['action'],
             'documentation_id' => $result['documentation_id'],
+            'article_id' => $articleIds[$result['documentation_id']] ?? null,
             'title' => $result['title'],
             'published' => $result['published'],
             'warnings' => $result['warnings'],
@@ -240,6 +246,7 @@ final class ArticleSourceService
         $conflicts = [];
         $unverified = [];
         $targets = [];
+        $linking = [];
         foreach ($requested as $i => $item) {
             $entry = $statuses[$item['key']];
             $status = $entry['status'];
@@ -285,17 +292,27 @@ final class ArticleSourceService
                         break;
                     }
 
-                    $target = Documentation::withTrashed()->lockForUpdate()->find((int) $item['documentation_id']);
-                    if ($target === null || $target->trashed()) {
+                    // 請求驗證已經確認兩個欄位只帶了一個；錯誤報在有帶的那個欄位上
+                    $idField = isset($item['article_id']) ? 'article_id' : 'documentation_id';
+                    $target = Documentation::withTrashed()->lockForUpdate()->find((int) $item[$idField]);
+                    // 用 article_id 指定的一定要是文章；documentation_id 照舊不看分類
+                    if ($target === null || $target->trashed() || ($idField === 'article_id' && ! $target->isArticle())) {
                         throw ValidationException::withMessages([
-                            "items.{$i}.documentation_id" => ['要連結的文章不存在或已刪除。'],
+                            "items.{$i}.{$idField}" => ['要連結的文章不存在或已刪除。'],
                         ]);
                     }
+                    // 同名欄位重複由請求驗證的 distinct 擋；這裡擋兩項各用一個欄位指到同一篇
+                    if (isset($linking[$target->id])) {
+                        throw ValidationException::withMessages([
+                            "items.{$i}.{$idField}" => ['同一篇文章不能連結到兩個來源檔案。'],
+                        ]);
+                    }
+                    $linking[$target->id] = true;
                     // 只能連到還沒有來源的文章，或同一個 repo 裡 slug 已經不在的文章（slug 改名後重新連結）
                     $linkable = $target->source_key === null
                         || ($target->source_repo === $config['repo'] && ! in_array($target->source_key, $presentKeys, true));
                     if (! $linkable) {
-                        $conflicts["items.{$i}.documentation_id"] = ['這篇文章已經連結到其他來源檔案。'];
+                        $conflicts["items.{$i}.{$idField}"] = ['這篇文章已經連結到其他來源檔案。'];
                         break;
                     }
                     $targets[$i] = $target;
@@ -541,10 +558,11 @@ final class ArticleSourceService
 
     /**
      * @param  array<string, mixed>  $entry
+     * @param  array<int, int>  $articleIds  文件的 id => 文章目前的編號（`ArticleReader::currentIds()`）
      * @param  array{reason: array<string, mixed>, paragraphs: array<string, mixed>|null}|null  $change  `changed`、`conflict` 才有
      * @return array<string, mixed>
      */
-    private function present(array $entry, ?array $change = null): array
+    private function present(array $entry, array $articleIds, ?array $change = null): array
     {
         $row = $entry['row'];
 
@@ -556,6 +574,7 @@ final class ArticleSourceService
             'status' => $entry['status'],
             'site_version' => $entry['status'] === self::STATUS_CONFLICT ? self::importedContentHash($row) : null,
             'documentation_id' => $row?->id,
+            'article_id' => $articleIds[$row?->id] ?? null,
             'published' => $row === null || $row->trashed() ? null : $row->isPublished(),
             'reason' => $entry['invalid'],
             'reason_message' => $entry['invalid'] === null ? null : self::reasonMessage($entry),
