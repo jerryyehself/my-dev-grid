@@ -22,6 +22,7 @@
 - 匯入文章時，專案名稱只比對專案，不會連到標題相同的其他作品；只對到其他種類時，警告代碼從 `about_scope_mismatch` 變成 `about_not_found`（#298）。
 - 資料：保留作品編號 23–33 給之後要搬移的文章（資料 migration，只推流水號，不新增、不修改任何列）（#295）。
 - 升級 `phpseclib/phpseclib` 4.0.4 → 4.0.5、`league/commonmark` 2.10.12 → 2.11.4，修正已公布的弱點（只動 `composer.lock`）（#289）。
+- 升級 `nesbot/carbon` 3.15.2 → 3.17.0，修正已公布的弱點（GHSA-5cvh-686p-h46c、GHSA-3hfg-7jjg-93f8，只動 `composer.lock`）。
 
 ### 修正
 
