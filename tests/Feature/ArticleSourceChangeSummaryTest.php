@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\ArticleUnit;
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Scope;
 use App\Services\ArticleUnitSync;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -36,6 +37,7 @@ class ArticleSourceChangeSummaryTest extends TestCase
         parent::setUp();
 
         $this->post = Scope::factory()->create(['name' => 'post']);
+        Scope::factory()->create(['name' => 'work']);
         $this->configureArticleSource();
         $this->fakeGitHub();
     }
@@ -124,12 +126,13 @@ class ArticleSourceChangeSummaryTest extends TestCase
         $before = self::fixture('token-saving.before-ids.md');
         $commit = $this->publishSourceFiles(['post.md' => $before]);
         $this->actingAsOwner();
-        $id = $this->import([['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($before), 'action' => 'create']], $commit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($before), 'action' => 'create']], $commit)->assertOk()->json('data.0.article_id');
 
-        // 後台在最後一節（來源）加了一段，標題也改了；後台存檔時會重切段落單位（DocumentationController）
-        $documentation = Documentation::findOrFail($id);
-        $documentation->forceFill(['title' => '站上改過的標題', 'body' => $documentation->body."\n站上加的一段。\n"])->save();
-        app(ArticleUnitSync::class)->sync($documentation);
+        // 後台在最後一節（來源）加了一段，標題也改了；後台存檔時會重切段落單位（DocumentationWriter）
+        $article = Implementation::findOrFail($id);
+        $article->update(['title' => '站上改過的標題']);
+        $article->articleContent->update(['body' => $article->articleContent->body."\n站上加的一段。\n"]);
+        app(ArticleUnitSync::class)->sync($article);
 
         $this->publishSourceFiles(['post.md' => self::fixture('token-saving.with-ids.md')]);
         $item = $this->getJson('/api/article-sources')->assertOk()->json('items.0');
@@ -146,8 +149,8 @@ class ArticleSourceChangeSummaryTest extends TestCase
         $old = self::fixture('token-saving.before-ids.md');
         $commit = $this->publishSourceFiles(['post.md' => $old]);
         $this->actingAsOwner();
-        $id = $this->import([['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($old), 'action' => 'create']], $commit)->assertOk()->json('data.0.documentation_id');
-        ArticleUnit::where('article_id', $id)->delete();
+        $id = $this->import([['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($old), 'action' => 'create']], $commit)->assertOk()->json('data.0.article_id');
+        ArticleUnit::where('implementation_id', $id)->delete();
 
         $this->publishSourceFiles(['post.md' => self::fixture('token-saving.with-ids.md')]);
         $item = $this->getJson('/api/article-sources')->assertOk()->json('items.0');
@@ -163,9 +166,9 @@ class ArticleSourceChangeSummaryTest extends TestCase
         $old = self::fixture('token-saving.with-ids.md');
         $commit = $this->publishSourceFiles(['post.md' => $old]);
         $this->actingAsOwner();
-        $id = $this->import([['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($old), 'action' => 'create']], $commit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($old), 'action' => 'create']], $commit)->assertOk()->json('data.0.article_id');
         // 站上先前有過、後來拿掉的單位（removed_at 有值）：新版寫回去時是新增，不是 changed
-        ArticleUnit::where('article_id', $id)->where('unit_id', 's7')->update(['removed_at' => now()]);
+        ArticleUnit::where('implementation_id', $id)->where('unit_id', 's7')->update(['removed_at' => now()]);
 
         $this->publishSourceFiles(['post.md' => $old."\n追加一行。\n"]);
         $item = $this->getJson('/api/article-sources')->assertOk()->json('items.0');
@@ -186,7 +189,7 @@ class ArticleSourceChangeSummaryTest extends TestCase
             ['key' => 'token-saving-mechanisms-inventory', 'expected_blob_sha' => self::blobSha($same), 'action' => 'create'],
             ['key' => 'gone-post', 'expected_blob_sha' => self::blobSha($gone), 'action' => 'create'],
         ], $commit)->assertOk();
-        Documentation::where('source_key', 'gone-post')->firstOrFail()->delete();
+        Implementation::where('title', '站上刪掉的文章')->sole()->delete();
         Documentation::factory()->create(['type' => $this->post->id, 'title' => '同名的文章', 'status' => 0]);
 
         $this->publishSourceFiles([

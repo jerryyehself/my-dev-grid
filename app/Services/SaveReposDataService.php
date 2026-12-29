@@ -417,7 +417,8 @@ class SaveReposDataService
 
     public function save_repos_content($repo)
     {
-        return Implementation::updateOrCreate(
+        // 文章也是實作：就算被填了 git_repo_id，也不能被同步改寫成專案
+        return Implementation::exceptArticles()->updateOrCreate(
             ['git_repo_id' => $repo['id']],
             [
                 'type' => $this->scope_id('project'),

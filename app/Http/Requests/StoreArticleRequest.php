@@ -2,12 +2,21 @@
 
 namespace App\Http\Requests;
 
-use App\Rules\ScopeIsArticle;
+use App\Models\Documentation;
+use App\Models\Implementation;
+use App\Traits\AcceptsArticleInput;
 
 class StoreArticleRequest extends StoreDocumentationRequest
 {
-    protected function typeRules(): array
+    use AcceptsArticleInput;
+
+    protected function prepareForValidation(): void
     {
-        return [new ScopeIsArticle];
+        $this->translateArticleInput();
+    }
+
+    public function article(): Documentation|Implementation|null
+    {
+        return null;
     }
 }

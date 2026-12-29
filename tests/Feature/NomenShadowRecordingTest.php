@@ -8,6 +8,7 @@ use App\Models\Nomen;
 use App\Models\Relation;
 use App\Models\Scope;
 use App\Models\Technique;
+use App\Services\NomenRecorder;
 use App\Services\NomenResolver;
 use App\Services\SaveReposDataService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -76,7 +77,7 @@ class NomenShadowRecordingTest extends TestCase
         return $this->postJson('/api/article-sources/import', [
             'commit_sha' => $commit,
             'items' => [['key' => 'post-a', 'expected_blob_sha' => self::blobSha($content), 'action' => 'create']],
-        ])->assertOk()->json('data.0.documentation_id');
+        ])->assertOk()->json('data.0.article_id');
     }
 
     private function relationId(string $name): int
@@ -175,10 +176,10 @@ class NomenShadowRecordingTest extends TestCase
         Implementation::factory()->create(['type' => Scope::where('name', 'project')->value('id'), 'title' => 'Laravel']);
         $id = $this->importArticle('[Laravel]', '[Laravel]');
 
-        $rows = Nomen::where('context_type', 'documentation')->where('context_id', $id)->orderBy('source')->get();
+        $rows = Nomen::where('context_type', 'implementation')->where('context_id', $id)->orderBy('source')->get();
         $this->assertSame([
-            ['front_matter.about_projects', $this->relationId('aboutProject')],
-            ['front_matter.about_techniques', $this->relationId('about')],
+            ['front_matter.about_projects', $this->relationId('discussesProject')],
+            ['front_matter.about_techniques', $this->relationId('techniqueDiscussedBy')],
         ], $rows->map(fn (Nomen $r) => [$r->source, $r->predicate_id])->all());
         $this->assertSame(['implementation', null], [$rows[0]->res_type, $rows[1]->res_type]);
     }
@@ -193,7 +194,7 @@ class NomenShadowRecordingTest extends TestCase
         $commit = $this->publishSourceFiles(['a.md' => $first]);
         $id = $this->postJson('/api/article-sources/import', ['commit_sha' => $commit, 'items' => [
             ['key' => 'post-a', 'expected_blob_sha' => self::blobSha($first), 'action' => 'create'],
-        ]])->assertOk()->json('data.0.documentation_id');
+        ]])->assertOk()->json('data.0.article_id');
 
         Carbon::setTestNow('2026-11-14 03:17:00');
         $second = self::article('post-a', '文章', "改過的內文。\n", ['about_techniques' => '[Laravel]', 'about_projects' => '[Laravel]']);
@@ -204,7 +205,26 @@ class NomenShadowRecordingTest extends TestCase
 
         $this->assertSame(
             ['front_matter.about_projects', 'front_matter.about_techniques'],
-            Nomen::where('context_id', $id)->where('context_type', 'documentation')->orderBy('source')->pluck('source')->all(),
+            Nomen::where('context_id', $id)->where('context_type', 'implementation')->orderBy('source')->pluck('source')->all(),
+        );
+    }
+
+    #[TestDox('還存成文件的文章記在文件底下；同編號的作品的列不會混在一起')]
+    public function test_documents_and_works_are_recorded_separately(): void
+    {
+        $document = Documentation::factory()->create(['type' => Scope::where('name', 'post')->value('id')]);
+        $work = Implementation::factory()->create(['id' => $document->id + 500000]);
+        $work->articleContent()->create(['body' => '']);
+        DB::table('documentations')->where('id', $document->id)->update(['id' => $work->id]);
+        $recorder = app(NomenRecorder::class);
+
+        foreach ([Documentation::findOrFail($work->id), $work, $work] as $article) {
+            $recorder->recordArticle($article, ['techniques' => ['Laravel'], 'projects' => []]);
+        }
+
+        $this->assertSame(
+            [['documentation', $this->relationId('about')], ['implementation', $this->relationId('techniqueDiscussedBy')]],
+            Nomen::where('context_id', $work->id)->orderBy('context_type')->get()->map(fn (Nomen $row) => [$row->context_type, $row->predicate_id])->all(),
         );
     }
 
@@ -248,8 +268,8 @@ class NomenShadowRecordingTest extends TestCase
 
         $id = $this->importArticle('[Laravel]', '[]');
 
-        $this->assertSame([$laravel->id], DB::table('documentation_technique')->where('documentation_id', $id)->pluck('technique_id')->map(fn ($v) => (int) $v)->all());
-        $this->assertSame('文章', Documentation::findOrFail($id)->title);
+        $this->assertSame([$laravel->id], DB::table('technique_implementation')->where('implementation_id', $id)->pluck('technique_id')->map(fn ($v) => (int) $v)->all());
+        $this->assertSame('文章', Implementation::findOrFail($id)->title);
         $this->assertNotEmpty($warnings());
     }
 

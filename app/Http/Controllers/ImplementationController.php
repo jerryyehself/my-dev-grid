@@ -8,13 +8,16 @@ use App\Http\Requests\UpdateImplementationRequest;
 use App\Http\Resources\ImplementationResource;
 use App\Models\Implementation;
 use App\Services\ImpliedBaseTechniques;
+use App\Traits\RefusesArticleWrites;
 use App\Traits\SyncsPivotRelations;
 use Dedoc\Scramble\Attributes\Endpoint;
+use Dedoc\Scramble\Attributes\Response;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Str;
 
 class ImplementationController extends Controller
 {
+    use RefusesArticleWrites;
     use SyncsPivotRelations;
 
     #[Endpoint(
@@ -82,11 +85,13 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '更新實作',
-        description: '更新實作欄位；有帶文件或技術時一併同步關聯，沒帶到的會移除：讀取端點會略過版本已經代表的技術，不要把讀到的 `techniques` 原樣送回。需要登入並有更新權限。',
+        description: '更新實作欄位；有帶文件或技術時一併同步關聯，沒帶到的會移除：讀取端點會略過版本已經代表的技術，不要把讀到的 `techniques` 原樣送回。不能更新文章：文章也在實作清單裡，但只能從文章的端點更新，這裡回 409。需要登入並有更新權限。',
     )]
+    #[Response(409, '這個實作是文章，要從文章的端點更新。')]
     public function update(UpdateImplementationRequest $request, Implementation $implementation)
     {
         $this->authorize('update', $implementation);
+        $this->refuseArticle($implementation);
 
         $data = $request->validated();
         $isUpdated = $implementation->update(Arr::except($data, ['documentations', 'techniques']));
@@ -108,11 +113,13 @@ class ImplementationController extends Controller
 
     #[Endpoint(
         title: '刪除實作',
-        description: '刪除指定的實作。需要登入並有刪除權限。',
+        description: '刪除指定的實作。不能刪除文章：文章只能從文章的端點刪除，這裡回 409。需要登入並有刪除權限。',
     )]
+    #[Response(409, '這個實作是文章，要從文章的端點刪除。')]
     public function destroy(Implementation $implementation)
     {
         $this->authorize('delete', $implementation);
+        $this->refuseArticle($implementation);
 
         $title = $implementation->title;
         $implementation->delete();

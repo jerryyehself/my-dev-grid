@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\ArticleUnit;
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Scope;
 use App\Services\ArticleUnitSplitter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -31,6 +32,7 @@ class ArticleSourceUnitsTest extends TestCase
         parent::setUp();
 
         $this->post = Scope::factory()->create(['name' => 'post']);
+        Scope::factory()->create(['name' => 'work']);
         $this->configureArticleSource();
         $this->fakeGitHub();
     }
@@ -43,10 +45,10 @@ class ArticleSourceUnitsTest extends TestCase
         $commit = $this->publishSourceFiles(['build-tooling.md' => $content]);
         $this->actingAsOwner();
 
-        $id = $this->import([$this->item('build-tooling', $content, 'create')], $commit)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('build-tooling', $content, 'create')], $commit)->assertOk()->json('data.0.article_id');
 
-        $expected = (new ArticleUnitSplitter)->split(Documentation::findOrFail($id)->body)['units'];
-        $rows = ArticleUnit::with('parent')->where('article_id', $id)->orderBy('id')->get();
+        $expected = (new ArticleUnitSplitter)->split(Implementation::findOrFail($id)->articleContent->body)['units'];
+        $rows = ArticleUnit::with('parent')->where('implementation_id', $id)->orderBy('id')->get();
         $this->assertSame(array_column($expected, 'unit_id'), $rows->pluck('unit_id')->all());
         $this->assertSame(array_column($expected, 'parent_id'), $rows->map(fn (ArticleUnit $row) => $row->parent?->unit_id)->all());
         $this->assertSame(array_column($expected, 'heading'), $rows->pluck('heading')->all());
@@ -60,8 +62,8 @@ class ArticleSourceUnitsTest extends TestCase
         $v1 = self::article('cloudflare', 'my-dev-grid-front 部署到 Cloudflare 的完整流程', $body);
         $c1 = $this->publishSourceFiles(['cloudflare.md' => $v1]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('cloudflare', $v1, 'create')], $c1)->assertOk()->json('data.0.documentation_id');
-        $before = ArticleUnit::where('article_id', $id)->get()->keyBy('unit_id');
+        $id = $this->import([$this->item('cloudflare', $v1, 'create')], $c1)->assertOk()->json('data.0.article_id');
+        $before = ArticleUnit::where('implementation_id', $id)->get()->keyBy('unit_id');
 
         // 第二節改副標，刪掉第八節
         $edited = preg_replace('/^## 二、Cloudflare Pages 現在其實是 Workers \+ Static Assets( \{#s2\})$/mu', '## 二、Pages 其實就是 Workers$1', $body, 1, $renamed);
@@ -71,7 +73,7 @@ class ArticleSourceUnitsTest extends TestCase
         $c2 = $this->publishSourceFiles(['cloudflare.md' => $v2]);
         $this->import([$this->item('cloudflare', $v2, 'update')], $c2)->assertOk();
 
-        $after = ArticleUnit::where('article_id', $id)->get()->keyBy('unit_id');
+        $after = ArticleUnit::where('implementation_id', $id)->get()->keyBy('unit_id');
         $this->assertSame($before->keys()->sort()->values()->all(), $after->keys()->sort()->values()->all());
         $this->assertSame($before['s2']->id, $after['s2']->id);
         $this->assertSame('二、Pages 其實就是 Workers', $after['s2']->heading);
@@ -100,7 +102,7 @@ class ArticleSourceUnitsTest extends TestCase
         $message = $response->json('errors')['items.0.expected_blob_sha'][0];
         $this->assertStringStartsWith('這篇文章不能匯入：標題行尾的 {#id} 有重複', $message);
         $this->assertStringContainsString('s1', $message);
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, Implementation::count());
         $this->assertSame(0, ArticleUnit::count());
     }
 
@@ -111,7 +113,7 @@ class ArticleSourceUnitsTest extends TestCase
         $v1 = self::article('post', '文章', $body);
         $c1 = $this->publishSourceFiles(['post.md' => $v1]);
         $this->actingAsOwner();
-        $id = $this->import([$this->item('post', $v1, 'create')], $c1)->assertOk()->json('data.0.documentation_id');
+        $id = $this->import([$this->item('post', $v1, 'create')], $c1)->assertOk()->json('data.0.article_id');
         $before = ArticleUnit::orderBy('id')->get()->toArray();
 
         $v2 = self::article('post', '文章', "## A {#a}\n甲\n## B {#a}\n乙\n");
@@ -119,7 +121,7 @@ class ArticleSourceUnitsTest extends TestCase
         $this->assertSame('invalid', $this->getJson('/api/article-sources')->assertOk()->json('items.0.status'));
         $this->import([$this->item('post', $v2, 'update')], $c2)->assertConflict()->assertJsonPath('reason', 'stale');
 
-        $this->assertSame($body, Documentation::findOrFail($id)->body);
+        $this->assertSame($body, Implementation::findOrFail($id)->articleContent->body);
         $this->assertSame($before, ArticleUnit::orderBy('id')->get()->toArray());
     }
 
@@ -135,8 +137,8 @@ class ArticleSourceUnitsTest extends TestCase
         $this->assertSame('unit_id_too_long', $items['too-long']['reason']);
         $this->assertSame('new', $items['at-limit']['status']);
 
-        $id = $this->import([$this->item('at-limit', $atLimit, 'create')], $commit)->assertOk()->json('data.0.documentation_id');
-        $this->assertSame(str_repeat('a', 255), ArticleUnit::where('article_id', $id)->where('level', 2)->value('unit_id'));
+        $id = $this->import([$this->item('at-limit', $atLimit, 'create')], $commit)->assertOk()->json('data.0.article_id');
+        $this->assertSame(str_repeat('a', 255), ArticleUnit::where('implementation_id', $id)->where('level', 2)->value('unit_id'));
     }
 
     #[TestDox('slug 重複又有重複 ID 的檔案，原因是 duplicate_slug，說明不帶 ID')]
@@ -183,7 +185,7 @@ class ArticleSourceUnitsTest extends TestCase
             $this->assertSame('寫入失敗', $e->getMessage());
         }
 
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, Implementation::count());
         $this->assertSame(0, ArticleUnit::count());
     }
 
@@ -195,7 +197,7 @@ class ArticleSourceUnitsTest extends TestCase
         $this->actingAsOwner();
         // 模擬比對出錯：要寫入的那一列之前，同一篇文章已經有同一個 unit_id
         ArticleUnit::creating(function (ArticleUnit $unit) {
-            DB::table('article_units')->insert(['article_id' => $unit->article_id, 'unit_id' => $unit->unit_id, 'role' => 'body', 'content' => '', 'content_hash' => str_repeat('0', 64)]);
+            DB::table('article_units')->insert(['implementation_id' => $unit->implementation_id, 'unit_id' => $unit->unit_id, 'role' => 'body', 'content' => '', 'content_hash' => str_repeat('0', 64)]);
         });
 
         $response = $this->import([$this->item('post', $content, 'create')], $commit);
@@ -203,7 +205,7 @@ class ArticleSourceUnitsTest extends TestCase
         $response->assertStatus(500);
         $this->assertNotSame('conflict', $response->json('reason'));
         $this->assertStringNotContainsString('同一篇文章剛被匯入過', $response->getContent());
-        $this->assertSame(0, Documentation::count());
+        $this->assertSame(0, Implementation::count());
         $this->assertSame(0, ArticleUnit::count());
 
         $this->withoutExceptionHandling();

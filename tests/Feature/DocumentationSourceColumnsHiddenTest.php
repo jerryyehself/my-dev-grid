@@ -168,7 +168,8 @@ class DocumentationSourceColumnsHiddenTest extends TestCase
         ];
 
         $created = $this->postJson('/api/documentations', [
-            'type' => $this->scope->id,
+            // 文件的端點不能新增文章
+            'type' => Scope::factory()->create(['name' => 'document'])->id,
             'title' => 'srcmark-created',
             ...$attempt,
         ])->assertCreated();

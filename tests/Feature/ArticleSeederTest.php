@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Scope;
 use Database\Seeders\ArticleSeeder;
 use Database\Seeders\ScopeSeeder;
@@ -33,11 +34,9 @@ class ArticleSeederTest extends TestCase
         $this->seed(ArticleSeeder::class);
         $this->seed(ArticleSeeder::class);
 
-        $this->assertSame(4, Documentation::count());
-        $this->assertSame(4, Documentation::where('status', Documentation::STATUS_PUBLISHED)->count());
-
-        $postId = Scope::where('name', 'post')->value('id');
-        $this->assertSame(4, Documentation::where('type', $postId)->count());
+        $this->assertSame(4, Implementation::articles()->count());
+        $this->assertSame(4, Implementation::where(['is_visible' => true, 'type' => Scope::where('name', 'work')->value('id')])->count());
+        $this->assertSame(0, Documentation::count());
     }
 
     #[TestDox('文章不需登入即可從公開 API 看到')]
@@ -47,7 +46,7 @@ class ArticleSeederTest extends TestCase
         $this->seed(ArticleSeeder::class);
         $this->seed(ArticleSeeder::class);
 
-        $response = $this->getJson('/api/documentations')->assertOk();
+        $response = $this->getJson('/api/articles')->assertOk();
 
         $this->assertCount(4, $response->json('data'));
 
@@ -56,7 +55,7 @@ class ArticleSeederTest extends TestCase
         }
 
         foreach ($response->json('data') as $article) {
-            $this->assertSame('post', $article['scope']['name']);
+            $this->assertSame('work', $article['scope']['name']);
             $this->assertNotEmpty($article['body']);
             // 標題是獨立欄位，body 不該再以重複的 H1 開頭
             $this->assertStringStartsNotWith('# ', $article['body']);
@@ -69,12 +68,13 @@ class ArticleSeederTest extends TestCase
         $this->seed(ScopeSeeder::class);
         $this->seed(ArticleSeeder::class);
 
-        Documentation::where('title', self::TITLES[0])->update(['body' => '被手動改過']);
+        $content = Implementation::where('title', self::TITLES[0])->sole()->articleContent;
+        $content->update(['body' => '被手動改過']);
 
         $this->seed(ArticleSeeder::class);
 
-        $this->assertSame(4, Documentation::count());
-        $this->assertNotSame('被手動改過', Documentation::where('title', self::TITLES[0])->value('body'));
+        $this->assertSame(4, Implementation::count());
+        $this->assertNotSame('被手動改過', $content->refresh()->body);
     }
 
     #[TestDox('已軟刪除的文章不會被重跑 seeder 復活')]
@@ -83,19 +83,38 @@ class ArticleSeederTest extends TestCase
         $this->seed(ScopeSeeder::class);
         $this->seed(ArticleSeeder::class);
 
-        Documentation::where('title', self::TITLES[1])->first()->delete();
+        Implementation::where('title', self::TITLES[1])->sole()->delete();
 
         $this->seed(ArticleSeeder::class);
 
-        $this->assertSame(3, Documentation::count());
-        $this->assertSame(4, Documentation::withTrashed()->count());
+        $this->assertSame(3, Implementation::count());
+        $this->assertSame(4, Implementation::withTrashed()->count());
     }
 
-    #[TestDox('缺少 post scope 時丟出明確錯誤')]
+    #[TestDox('文章還存成文件時更新那一筆，刪掉的不另外建；同名的專案不受影響')]
+    public function test_articles_stored_as_documents_are_updated_in_place(): void
+    {
+        $this->seed(ScopeSeeder::class);
+        $post = Scope::where('name', 'post')->value('id');
+        $kept = Documentation::factory()->create(['type' => $post, 'title' => self::TITLES[0], 'body' => '被手動改過']);
+        Documentation::factory()->create(['type' => $post, 'title' => self::TITLES[1]])->delete();
+        $project = Implementation::factory()->create(['title' => self::TITLES[2], 'is_visible' => false]);
+
+        $this->seed(ArticleSeeder::class);
+
+        $this->assertNotSame('被手動改過', $kept->refresh()->body);
+        $this->assertEqualsCanonicalizing([self::TITLES[2], self::TITLES[3]], Implementation::articles()->pluck('title')->all());
+        $this->assertFalse($project->refresh()->is_visible);
+        $this->assertFalse($project->isArticle());
+    }
+
+    #[TestDox('缺少 post 或 work scope 時丟出明確錯誤')]
     public function test_it_throws_a_clear_error_when_the_post_scope_is_missing()
     {
+        Scope::factory()->create(['name' => 'post']);
+
         $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('ScopeSeeder');
+        $this->expectExceptionMessage('name = work');
 
         $this->seed(ArticleSeeder::class);
     }
@@ -109,19 +128,21 @@ class ArticleSeederTest extends TestCase
         $this->seed(ScopeSeeder::class);
         $this->seed(ArticleSeeder::class);
 
-        foreach (Documentation::all() as $article) {
-            $this->assertDoesNotMatchRegularExpression('/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/', $article->body, "{$article->title}: email");
-            $this->assertDoesNotMatchRegularExpression('/\b(session_|cse_|trig_)[A-Za-z0-9]+/', $article->body, "{$article->title}: session/trigger id");
-            $this->assertDoesNotMatchRegularExpression('/\b[0-9a-f]{32}\b/', $article->body, "{$article->title}: 32 位十六進位（帳號 id／token）");
-            $this->assertDoesNotMatchRegularExpression('/\\b[DT]-[0-9]+\\b/', $article->body, "{$article->title}: 內部決策／待辦編號");
-            $this->assertStringNotContainsString('jerry40522', $article->body);
-            $this->assertStringNotContainsString('jerry-dev', $article->body);
-            $this->assertStringNotContainsString('求職', $article->body);
-            $this->assertStringNotContainsString('履歷', $article->body);
-            $this->assertStringNotContainsString('薪', $article->body);
+        $articles = Implementation::articles()->with('articleContent')->get();
+        $this->assertCount(4, $articles);
+        foreach ($articles as $article) {
+            $this->assertDoesNotMatchRegularExpression('/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/', $article->articleContent->body, "{$article->title}: email");
+            $this->assertDoesNotMatchRegularExpression('/\b(session_|cse_|trig_)[A-Za-z0-9]+/', $article->articleContent->body, "{$article->title}: session/trigger id");
+            $this->assertDoesNotMatchRegularExpression('/\b[0-9a-f]{32}\b/', $article->articleContent->body, "{$article->title}: 32 位十六進位（帳號 id／token）");
+            $this->assertDoesNotMatchRegularExpression('/\\b[DT]-[0-9]+\\b/', $article->articleContent->body, "{$article->title}: 內部決策／待辦編號");
+            $this->assertStringNotContainsString('jerry40522', $article->articleContent->body);
+            $this->assertStringNotContainsString('jerry-dev', $article->articleContent->body);
+            $this->assertStringNotContainsString('求職', $article->articleContent->body);
+            $this->assertStringNotContainsString('履歷', $article->articleContent->body);
+            $this->assertStringNotContainsString('薪', $article->articleContent->body);
             // 私有 repo 的指標與對話敘述不進公開文章（public-repo-content）
             foreach (['daily-claude-summary', 'management-debt-ledger', 'decision-register', 'my-dev-grid-skills', 'roles/', 'reports/', '使用者提到'] as $needle) {
-                $this->assertStringNotContainsString($needle, $article->body, "{$article->title}: {$needle}");
+                $this->assertStringNotContainsString($needle, $article->articleContent->body, "{$article->title}: {$needle}");
             }
         }
     }

@@ -3,7 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\ImportArticleSourcesRequest;
-use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Services\ArticleSourceService;
 use Dedoc\Scramble\Attributes\Endpoint;
 use Dedoc\Scramble\Attributes\Response;
@@ -30,6 +30,7 @@ class ArticleSourceController extends Controller
             .'（匯入實際會當成同一段更新），底下內容也改了的 H3 一起算；標題與內文同時大改的段落匯入也會建新的，兩邊一致。'
             .'`about_*` 與站上比對的是這篇文章匯入時記下的名稱，開始記錄匯入名稱之前匯入、之後沒有重新匯入的文章，名稱會全部顯示成新增。'
             .'`article_id` 是站上那篇文章目前的編號，跟文章端點的 `id` 相同；沒有對應的文章，或對到的文件不是文章時是 null。'
+            .'`documentation_id` 只有還存成文件的文章才有，已經改存成作品的文章是 null。'
             .'需要登入。來源未設定回 503（`reason: not_configured`）；GitHub 拒絕或出錯回 502，被 GitHub 限流回 503，'
             .'`reason` 說明是哪一種。',
     )]
@@ -38,7 +39,7 @@ class ArticleSourceController extends Controller
     #[Response(503, '文章來源未設定，或被 GitHub 限流（帶 `Retry-After`）。')]
     public function index(ArticleSourceService $articleSources): JsonResponse
     {
-        $this->authorize('import', Documentation::class);
+        $this->authorize('import', Implementation::class);
 
         return response()->json($articleSources->listing());
     }
@@ -46,8 +47,8 @@ class ArticleSourceController extends Controller
     #[Endpoint(
         title: '匯入文章',
         description: '依清單的選擇匯入：`create` 新增成草稿；`update` 用來源的內容更新已連結的文章，不改它的發布狀態；'
-            .'`link` 把來源記到既有文章上，不改標題與內文，要連結的文章用 `article_id` 或 `documentation_id` 其中一個指定；'
-            .'回應的 `article_id` 是那篇文章目前的編號，連結的文件不是文章時是 null。`create`、`update` 時，原稿 front matter 的 '
+            .'`link` 把來源記到既有文章上，不改標題與內文，要連結的文章用 `article_id` 指定（還存成文件的也可以改用 `documentation_id`，兩個只能帶一個）；'
+            .'回應的 `article_id` 是那篇文章目前的編號，連結的文件不是文章時是 null；`documentation_id` 只有還存成文件的才有，新增的文章是 null。`create`、`update` 時，原稿 front matter 的 '
             .'`about_techniques`、`about_projects`（名稱清單，不分大小寫）會對上站上的技術與專案，新增文章到它們的連結；'
             .'只新增，不刪除也不改既有的連結，重複匯入不會重複，找不到、對上不只一筆或分類不符的名稱不會建立連結，也不會自動新增技術或專案，'
             .'只在該篇的 `warnings` 回報。`create`、`update` 也會把內文依 H2、H3 切成段落單位存起來，'
@@ -62,13 +63,13 @@ class ArticleSourceController extends Controller
             .'少了 `expected_site_version` 回 422。站上的標題、日期或內文在列出清單之後又改過時回 409，整批都不寫入，'
             .'不會蓋掉看清單時還沒看到的修改。需要登入。',
     )]
-    #[Response(200, type: 'array{commit_sha: string, data: list<array{key: string, action: "create"|"update"|"link", documentation_id: int, article_id: int|null, title: string, published: bool, warnings: list<array{code: string, message: string, line: int|null}>}>, message: string}')]
+    #[Response(200, type: 'array{commit_sha: string, data: list<array{key: string, action: "create"|"update"|"link", documentation_id: int|null, article_id: int|null, title: string, published: bool, warnings: list<array{code: string, message: string, line: int|null}>}>, message: string}')]
     #[Response(409, '清單已過期或要匯入的檔案不能匯入（`reason: stale`）、或站上的狀態已經改變（`reason: conflict`，包括站上的內容在列出清單之後又改過，key 是 `items.N.expected_site_version`）。`errors` 以請求欄位為 key 列出原因。判斷不出來源 commit 的先後、要確認才能更新的項目，key 是 `items.N.confirm_unverified_base`，並列在 `unverified_commits`（`[{index: int, commit_sha: string}]`，沒有這種項目時不會出現）。')]
     #[Response(502, 'GitHub 拒絕請求或回應錯誤，`reason` 說明是哪一種。')]
     #[Response(503, '文章來源未設定、找不到文章分類，或被 GitHub 限流（帶 `Retry-After`）。')]
     public function import(ImportArticleSourcesRequest $request, ArticleSourceService $articleSources): JsonResponse
     {
-        $this->authorize('import', Documentation::class);
+        $this->authorize('import', Implementation::class);
 
         $data = $request->validated();
         $items = array_map(fn (array $item) => [

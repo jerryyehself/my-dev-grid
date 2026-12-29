@@ -21,7 +21,7 @@ use Illuminate\Support\Facades\DB;
  *
  * 沒有加進來的：
  *
- * - `ArticleSeeder`：文章是內容不是預設資料，而且用 `updateOrCreate`，重跑會把後台改過的內文蓋回 fixture。
+ * - `ArticleSeeder`：文章是內容不是預設資料，而且同名就覆寫，重跑會把後台改過的內文蓋回 fixture。
  * - `GitHubReposSnapshotSeeder`：GitHub repo 的快照，正式環境由每天的同步 Job 負責。
  * - `RepoLineageRelationsSeeder`：要先有同步進來的 repo，找不到就丟錯。
  *

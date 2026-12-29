@@ -3,6 +3,7 @@
 namespace App\Logging;
 
 use App\Enums\SecurityEvent;
+use App\Models\ArticleContent;
 use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Relation;
@@ -46,6 +47,7 @@ final class AdminAudit
         Documentation::class,
         Technique::class,
         Implementation::class,
+        ArticleContent::class,
     ];
 
     /** 每次寫入都會變、沒有稽核意義的欄位 */
@@ -93,9 +95,9 @@ final class AdminAudit
      *
      * @param  string  $action  import 或 link
      */
-    public static function articleSourceImported(string $action, Documentation $documentation, string $sourceKey, string $blobSha, string $commitSha): void
+    public static function articleSourceImported(string $action, Documentation|Implementation $article, string $sourceKey, string $blobSha, string $commitSha): void
     {
-        self::record($action, $documentation, [
+        self::record($action, $article, [
             'source_key' => $sourceKey,
             'blob_sha' => $blobSha,
             'commit_sha' => $commitSha,

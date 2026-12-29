@@ -218,8 +218,12 @@ class SoftDeletedForeignKeyTest extends TestCase
         }
 
         $type = Scope::factory()->create(['parent_class' => $top->id]);
-        // 文章端點只收 `post`，而且更新的那一篇本身要是文章：要刪除 `type` 時刪另一個分類，不能刪到 `post`
+        // 文章端點只收 `post`，而且更新的那一篇本身要是文章：要刪除 `type` 時刪另一個分類，不能刪到 `post`。
+        // 新增的文章存成作品，還需要 `work`
         $post = $own === 'article' ? Scope::factory()->create(['name' => 'post', 'parent_class' => $top->id]) : null;
+        if ($post !== null) {
+            Scope::factory()->create(['name' => 'work', 'parent_class' => $top->id]);
+        }
         if ($only !== 'type') {
             $type = $post ?? $type;
         }

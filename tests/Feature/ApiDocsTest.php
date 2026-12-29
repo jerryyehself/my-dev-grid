@@ -261,7 +261,9 @@ class ApiDocsTest extends TestCase
             $operation = $document['paths']['/articles/{article}'][$method];
             $this->assertSame('integer', $operation['parameters'][0]['schema']['type']);
             $this->assertArrayHasKey('404', $operation['responses']);
-            $this->assertArrayHasKey('409', $operation['responses']);
+            $this->assertArrayNotHasKey('409', $operation['responses']);
+            // 文章也在實作清單裡，但不能從實作的端點寫
+            $this->assertArrayHasKey('409', $document['paths']['/implementations/{implementation}'][$method]['responses']);
         }
 
         // 請求的欄位跟文件端點同一套

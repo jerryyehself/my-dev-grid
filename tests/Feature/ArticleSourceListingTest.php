@@ -5,7 +5,6 @@ namespace Tests\Feature;
 use App\Models\Documentation;
 use App\Models\Implementation;
 use App\Models\Scope;
-use App\Services\ArticleSourceService;
 use Closure;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -17,17 +16,21 @@ use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
 use Tests\Concerns\FakesArticleSourceRepo;
+use Tests\Concerns\StoredArticle;
+use Tests\Concerns\StoresArticlesEitherWay;
 use Tests\TestCase;
 
 /**
  * `GET /api/article-sources`：從文章來源 repo 列出可匯入的文章與它們的狀態。
  *
  * GitHub 用 `FakesArticleSourceRepo` 模擬，不打真的 API。
+ * 站上的文章預設存成作品；`ArticleSourceListingOfDocumentsTest` 把同一組測試換成還存成文件的文章再跑一次。
  */
 class ArticleSourceListingTest extends TestCase
 {
     use FakesArticleSourceRepo;
     use RefreshDatabase;
+    use StoresArticlesEitherWay;
 
     private Scope $post;
 
@@ -36,6 +39,7 @@ class ArticleSourceListingTest extends TestCase
         parent::setUp();
 
         $this->post = Scope::factory()->create(['name' => 'post']);
+        Scope::factory()->create(['name' => 'work']);
         $this->configureArticleSource();
         $this->fakeGitHub();
     }
@@ -71,11 +75,11 @@ class ArticleSourceListingTest extends TestCase
         $changed = $this->linked('changed-post', 'posts/changed.md', str_repeat('1', 40), "舊版內文。\n", ['status' => Documentation::STATUS_PUBLISHED]);
         $unchanged = $this->linked('unchanged-post', 'posts/unchanged.md', self::blobSha($unchangedContent), "內文第一段。\n");
         $deleted = $this->linked('deleted-post', 'posts/deleted.md', self::blobSha($deletedContent), "內文第一段。\n");
-        $deleted->delete();
+        $deleted->row->delete();
         $conflict = $this->linked('conflict-post', 'posts/conflict.md', str_repeat('2', 40), "匯入時的內文。\n");
         $conflict->forceFill(['body' => "站上改過的內文。\n"])->save();
         $removed = $this->linked('removed-post', 'posts/removed.md', str_repeat('3', 40), "已經不在來源的文章。\n");
-        $match = Documentation::factory()->create(['type' => $this->post->id, 'title' => '既有的同名文章', 'status' => 0]);
+        $match = $this->storeArticle(['title' => '既有的同名文章', 'status' => Documentation::STATUS_DRAFT]);
 
         $this->actingAsOwner();
         $response = $this->getJson('/api/article-sources')->assertOk();
@@ -95,11 +99,14 @@ class ArticleSourceListingTest extends TestCase
                 'posts/removed.md' => ['removed', $removed->id],
                 'posts/unchanged.md' => ['unchanged', $unchanged->id],
             ],
-            $items->map(fn (array $item) => [$item['status'], $item['documentation_id']])->sortKeys()->all(),
+            $items->map(fn (array $item) => [$item['status'], $item['article_id']])->sortKeys()->all(),
         );
 
-        // 文章還存在文件表時，兩個編號相同
-        $this->assertSame($items->pluck('documentation_id', 'path')->all(), $items->pluck('article_id', 'path')->all());
+        // documentation_id 只有還存成文件的才有，這時兩個編號相同
+        $this->assertSame(
+            $items->map(fn (array $item) => $this->storesDocuments ? $item['article_id'] : null)->all(),
+            $items->pluck('documentation_id', 'path')->all(),
+        );
 
         $this->assertSame('new-post', $items['posts/new.md']['key']);
         $this->assertSame('新文章', $items['posts/new.md']['title']);
@@ -113,38 +120,71 @@ class ArticleSourceListingTest extends TestCase
         $this->assertNull($items['posts/new.md']['reason']);
     }
 
-    #[TestDox('article_id 是文章目前的編號：搬成作品的是作品的編號，真的刪除的照舊，不是文章的是 null')]
-    public function test_article_id_is_the_current_id(): void
+    #[TestDox('搬成作品的文章認得出來：不是已刪除也不是新文章；作品刪了才算已刪除，搬移前就刪掉的照舊')]
+    public function test_moved_articles_are_recognised(): void
     {
-        $files = ['moved' => 14, 'deleted' => 15, 'live' => 16, 'gone' => 17];
-        $this->publishSourceFiles([
-            ...collect($files)->mapWithKeys(fn (int $id, string $key) => ["{$key}.md" => self::article($key, $key)])->all(),
-            'reference.md' => self::article('reference', '參考資料'),
-        ]);
-        foreach ($files as $key => $id) {
-            $this->linked($key, "{$key}.md", str_repeat('1', 40), "內文。\n", ['id' => $id]);
+        // 文件編號 => 作品編號，照文章編號的對照表；'deleted' 在搬移之前就刪掉了，沒有搬
+        $moved = ['moved' => [14, 25], 'gone' => [17, 28], 'renamed' => [18, 29]];
+        $files = [];
+        foreach (['moved', 'gone', 'renamed', 'deleted', 'live'] as $key) {
+            $files["{$key}.md"] = self::article($key, $key);
         }
-        // 14 搬成作品 25；15 真的刪掉了，另一個編號 26 是專案；17 搬成作品 28 之後，作品也刪掉了
-        foreach ([25, 26, 28] as $id) {
-            Implementation::factory()->create(['id' => $id]);
+        $this->publishSourceFiles([...$files, 'after.md' => self::article('after', '換過 slug'), 'reference.md' => self::article('reference', '參考資料')]);
+        $this->storesDocuments = true;
+        $this->linked('deleted', 'deleted.md', self::blobSha($files['deleted.md']), "內文。\n", ['id' => 15])->row->delete();
+        // 15 的另一個編號 26 是專案，不是搬過去的文章
+        Implementation::factory()->create(['id' => 26]);
+        $this->linked('live', 'live.md', self::blobSha($files['live.md']), "內文。\n", ['id' => 16]);
+        foreach ($moved as $key => [$old, $new]) {
+            $source = [$key, "{$key}.md", self::blobSha($files["{$key}.md"]), "內文。\n"];
+            $this->storesDocuments = true;
+            $this->linked(...[...$source, ['id' => $old]]);
+            // 搬移不觸發 model 事件，舊的那一列只是軟刪除，來源欄位還留著
+            DB::table('documentations')->where('id', $old)->update(['deleted_at' => now()]);
+            DB::table('implementations')->insert(['id' => $new, 'type' => Implementation::articleTypeId(), 'title' => $key, 'is_visible' => true]);
+            DB::table('article_contents')->insert([
+                'implementation_id' => $new,
+                ...(array) DB::table('documentations')->where('id', $old)
+                    ->first(['body', 'creation_date', 'source_repo', 'source_key', 'source_path', 'source_blob_sha', 'source_commit_sha', 'source_imported_at', 'source_body_hash']),
+            ]);
         }
-        DB::table('article_contents')->insert([['implementation_id' => 25, 'body' => ''], ['implementation_id' => 28, 'body' => '']]);
         Implementation::findOrFail(28)->delete();
-        foreach ([14, 15, 17] as $id) {
-            Documentation::findOrFail($id)->delete();
-        }
+        // 搬移之後換了 slug：舊的那一列還記著舊 slug，不能讓舊 slug 看起來像已刪除的文章
+        DB::table('article_contents')->where('implementation_id', 29)->update(['source_key' => 'after', 'source_path' => 'after.md', 'source_blob_sha' => self::blobSha(self::article('after', '換過 slug'))]);
         $reference = Documentation::factory()->create(['id' => 23, 'title' => '參考資料']);
         $this->actingAsOwner();
 
         $items = collect($this->getJson('/api/article-sources')->assertOk()->json('items'))->keyBy('path');
 
         $this->assertSame([
-            'deleted.md' => [15, 15],
-            'gone.md' => [17, 17],
-            'live.md' => [16, 16],
-            'moved.md' => [14, 25],
-            'reference.md' => [$reference->id, null],
-        ], $items->map(fn (array $item) => [$item['documentation_id'], $item['article_id']])->sortKeys()->all());
+            'after.md' => ['unchanged', null, 29],
+            'deleted.md' => ['site_deleted', 15, 15],
+            'gone.md' => ['site_deleted', null, 28],
+            'live.md' => ['unchanged', 16, 16],
+            'moved.md' => ['unchanged', null, 25],
+            'reference.md' => ['possible_match', $reference->id, null],
+            'renamed.md' => ['new', null, null],
+        ], $items->map(fn (array $item) => [$item['status'], $item['documentation_id'], $item['article_id']])->sortKeys()->all());
+    }
+
+    #[TestDox('同名的文章兩種存法都有時，列出存成作品的那一篇；已刪除的不算')]
+    public function test_possible_match_prefers_the_work(): void
+    {
+        $this->publishSourceFiles(['a.md' => self::article('a', '同名'), 'b.md' => self::article('b', '只剩文件')]);
+        $this->storesDocuments = true;
+        $this->storeArticle(['title' => '同名']);
+        $document = $this->storeArticle(['title' => '只剩文件']);
+        $this->storesDocuments = false;
+        $work = $this->storeArticle(['title' => '同名']);
+        $this->storeArticle(['title' => '只剩文件'])->row->delete();
+        // 同名的專案不是文章，不能列進來
+        Implementation::factory()->create(['title' => '只剩文件']);
+        $this->actingAsOwner();
+
+        $items = collect($this->getJson('/api/article-sources')->assertOk()->json('items'))->keyBy('key');
+
+        $this->assertSame(['possible_match', null, $work->id], [$items['a']['status'], $items['a']['documentation_id'], $items['a']['article_id']]);
+        $this->assertSame(['possible_match', $document->id, $document->id], [$items['b']['status'], $items['b']['documentation_id'], $items['b']['article_id']]);
     }
 
     /**
@@ -172,13 +212,13 @@ class ArticleSourceListingTest extends TestCase
     public function test_site_edits_to_title_date_or_body_are_conflicts(array $edits, string $expected): void
     {
         $this->publishSourceFiles(['post.md' => self::article('the-post', '來源的新標題', "來源的新版。\n")]);
-        $documentation = $this->linked('the-post', 'post.md', str_repeat('1', 40), "匯入時的內文。\n", ['creation_date' => '2026-01-02']);
-        $documentation->forceFill($edits)->save();
+        $article = $this->linked('the-post', 'post.md', str_repeat('1', 40), "匯入時的內文。\n", ['creation_date' => '2026-01-02']);
+        $article->forceFill($edits)->save();
         $this->actingAsOwner();
 
         $this->getJson('/api/article-sources')->assertOk()
             ->assertJsonPath('items.0.status', $expected)
-            ->assertJsonPath('items.0.documentation_id', $documentation->id);
+            ->assertJsonPath('items.0.article_id', $article->id);
     }
 
     /**
@@ -200,8 +240,8 @@ class ArticleSourceListingTest extends TestCase
     public function test_record_without_title_and_date_is_a_conflict(Closure $hash): void
     {
         $this->publishSourceFiles(['post.md' => self::article('the-post', '來源的新標題', "來源的新版。\n")]);
-        $documentation = $this->linked('the-post', 'post.md', str_repeat('1', 40), "匯入時的內文。\n");
-        $documentation->forceFill(['source_body_hash' => $hash("匯入時的內文。\n")])->save();
+        $article = $this->linked('the-post', 'post.md', str_repeat('1', 40), "匯入時的內文。\n");
+        $article->forceFill(['source_body_hash' => $hash("匯入時的內文。\n")])->save();
         $this->actingAsOwner();
 
         $this->getJson('/api/article-sources')->assertOk()->assertJsonPath('items.0.status', 'conflict');
@@ -218,7 +258,7 @@ class ArticleSourceListingTest extends TestCase
             'new.md' => self::article('new-post', '新文章'),
         ]);
         $this->linked('unchanged-post', 'unchanged.md', self::blobSha($unchangedContent), "內文第一段。\n");
-        $this->linked('deleted-post', 'deleted.md', self::blobSha($deletedContent), "內文第一段。\n")->delete();
+        $this->linked('deleted-post', 'deleted.md', self::blobSha($deletedContent), "內文第一段。\n")->row->delete();
 
         $this->actingAsOwner();
         $this->getJson('/api/article-sources')->assertOk();
@@ -553,19 +593,19 @@ class ArticleSourceListingTest extends TestCase
      *
      * @param  array<string, mixed>  $attributes
      */
-    private function linked(string $key, string $path, string $blobSha, string $body, array $attributes = []): Documentation
+    private function linked(string $key, string $path, string $blobSha, string $body, array $attributes = []): StoredArticle
     {
-        $documentation = Documentation::factory()->create(['type' => $this->post->id, 'title' => "{$key} 的站上標題", 'body' => $body] + $attributes);
-        $documentation->forceFill([
+        $article = $this->storeArticle($attributes + ['title' => "{$key} 的站上標題", 'body' => $body, 'status' => Documentation::STATUS_DRAFT]);
+        $article->forceFill([
             'source_repo' => $this->sourceRepo,
             'source_key' => $key,
             'source_path' => $path,
             'source_blob_sha' => $blobSha,
             'source_commit_sha' => str_repeat('9', 40),
             'source_imported_at' => '2026-01-01 00:00:00',
-            'source_body_hash' => ArticleSourceService::importedContentHash($documentation),
+            'source_body_hash' => $article->contentHash(),
         ])->save();
 
-        return $documentation;
+        return $article;
     }
 }

@@ -24,8 +24,8 @@ class ArticleResource extends JsonResource
         /** @var Documentation|Implementation $article */
         $article = $this->resource;
         $work = $article instanceof Implementation ? $article : null;
-        // 內文、日期、技術與專案的連結：作品放在 articleContent，文件就在自己身上
-        $content = $work === null ? $article : $work->articleContent;
+        // 內文、日期與技術的連結：作品放在 articleContent，文件就在自己身上
+        $content = $article->articleFields();
 
         return [
             /** 文章目前的編號。部分文章有兩個編號，用另一個編號查詢時，這個值跟網址上的不同。 */
@@ -56,7 +56,7 @@ class ArticleResource extends JsonResource
             /** 文章談到的技術；`relation_id` 是這條連結的述詞。 */
             'techniques' => TechniqueResource::collection($content->techniques),
             /** 文章連到的專案，不含其他文章；`relation_id` 是這條連結的述詞。未登入時不含設為不公開的專案。 */
-            'implementations' => ImplementationResource::collection($work === null ? $article->implementations : $content->projects),
+            'implementations' => ImplementationResource::collection($work === null ? $article->implementations : $work->articleProjects),
         ];
     }
 }

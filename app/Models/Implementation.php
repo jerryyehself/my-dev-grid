@@ -2,11 +2,14 @@
 
 namespace App\Models;
 
+use App\Services\ArticleCitationLinker;
 use App\Traits\ResolvesPositiveIntegerRouteKeys;
 use Database\Factories\ImplementationFactory;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -34,6 +37,31 @@ class Implementation extends Model
     ];
 
     protected $dateFormat = 'Y-m-d H:i:s';
+
+    /** @var list<int> 刪除前這篇文章引用的文件，見 `booted()` */
+    private array $citedBeforeDelete = [];
+
+    /**
+     * 文章引用的文件，發布狀態跟著引用它的文章走，理由跟 `Documentation::booted()` 相同：公開狀態改了、被刪除或
+     * 還原，都要重算。專案沒有引用邊，這裡什麼都不會動。
+     *
+     * 刪除前先記下引用了哪些文件：真的刪掉（force delete）時連結表的列會跟著刪，等刪完就查不到了。
+     *
+     * 用 query builder 整批改 `is_visible` 不會觸發事件，不會重算。
+     */
+    protected static function booted(): void
+    {
+        static::updated(function (Implementation $implementation) {
+            if ($implementation->wasChanged('is_visible')) {
+                (new ArticleCitationLinker)->refreshCitedBy($implementation);
+            }
+        });
+        static::deleting(function (Implementation $implementation) {
+            $implementation->citedBeforeDelete = (new ArticleCitationLinker)->citedDocumentIds($implementation);
+        });
+        static::deleted(fn (Implementation $implementation) => (new ArticleCitationLinker)->refreshDocuments($implementation->citedBeforeDelete));
+        static::restored(fn (Implementation $implementation) => (new ArticleCitationLinker)->refreshCitedBy($implementation));
+    }
 
     /**
      * 這次請求看不看得到設為不公開（`is_visible = false`）的專案。
@@ -94,6 +122,30 @@ class Implementation extends Model
             : $this->articleContent()->exists());
     }
 
+    /** 文章存成作品時的分類 id（最小 id 的 `work`）；沒有這個分類時是 null。是不是文章不看它，看 `isArticle()`。 */
+    public static function articleTypeId(): ?int
+    {
+        $id = Scope::where('name', 'work')->orderBy('id')->value('id');
+
+        return $id === null ? null : (int) $id;
+    }
+
+    /** 文章是不是已發布：存成作品的文章用 `is_visible` 表示，草稿就是不公開。名稱跟 `Documentation::isPublished()` 一致。 */
+    public function isPublished(): bool
+    {
+        return (bool) $this->is_visible;
+    }
+
+    /**
+     * 文章的內文、日期與來源欄位（`source_*`）放在哪一筆。只能對文章呼叫；專案沒有這一筆。
+     *
+     * 文章有兩種存法（見 `ArticleReader`），兩種 model 都有這個方法，處理文章的程式才不用到處分辨是哪一種。
+     */
+    public function articleFields(): ArticleContent
+    {
+        return $this->articleContent;
+    }
+
     public function scope()
     {
         return $this->belongsTo(Scope::class, 'type');
@@ -107,6 +159,33 @@ class Implementation extends Model
     public function techniques()
     {
         return $this->belongsToMany(Technique::class, 'technique_implementation')->withPivot('relation_id', 'manually_set_at')->withTimestamps();
+    }
+
+    /**
+     * 文章連到的專案等作品，不看是哪個述詞；文章是主詞，存在 `entity_relations`。
+     *
+     * 讀取時不含別的文章：文章引用文章也存在同一張表，但那是引用，不是這篇文章的專案。寫入（`attach()`、`detach()`）
+     * 看的是連結表，不受這個條件影響，所以整份覆蓋時要走 `SyncsPivotRelations::syncPivot()`，它不會拿掉連到文章的連結。
+     *
+     * @return BelongsToMany<Implementation, $this>
+     */
+    public function articleProjects(): BelongsToMany
+    {
+        return $this->belongsToMany(self::class, 'entity_relations', 'subject_id', 'object_id')
+            ->withPivotValue('entity_type', 'implementation')
+            ->withPivot('relation_id')
+            ->withTimestamps()
+            ->whereDoesntHave('articleContent');
+    }
+
+    /**
+     * 文章切成的段落單位，跟 `Documentation::units()` 相同，只是掛在作品底下。
+     *
+     * @return HasMany<ArticleUnit, $this>
+     */
+    public function units(): HasMany
+    {
+        return $this->hasMany(ArticleUnit::class);
     }
 
     /**

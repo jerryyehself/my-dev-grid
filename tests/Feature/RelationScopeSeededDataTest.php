@@ -39,37 +39,37 @@ class RelationScopeSeededDataTest extends TestCase
         return Relation::where('name', $name)->firstOrFail()->id;
     }
 
-    #[TestDox('文件（post）可用 specs 連到技術（framework），反向的 specifiedBy 不行')]
+    #[TestDox('文件（document）可用 specs 連到技術（framework），反向的 specifiedBy 不行')]
     public function test_documentation_to_technique(): void
     {
         $technique = Technique::factory()->create(['type' => $this->scopeId('framework')]);
 
         $this->postJson('/api/documentations', [
-            'type' => $this->scopeId('post'),
-            'title' => 'Spec post',
+            'type' => $this->scopeId('document'),
+            'title' => 'Spec document',
             'techniques' => [['id' => $technique->id, 'relation_id' => $this->relationId('specs')]],
         ])->assertCreated();
 
         $this->postJson('/api/documentations', [
-            'type' => $this->scopeId('post'),
+            'type' => $this->scopeId('document'),
             'title' => 'Wrong direction',
             'techniques' => [['id' => $technique->id, 'relation_id' => $this->relationId('specifiedBy')]],
         ])->assertUnprocessable()->assertJsonValidationErrors(['techniques.0.relation_id']);
     }
 
-    #[TestDox('文件（post）可用 documents 連到實作（project），反向的 documentedBy 不行')]
+    #[TestDox('文件（document）可用 documents 連到實作（project），反向的 documentedBy 不行')]
     public function test_documentation_to_implementation(): void
     {
         $implementation = Implementation::factory()->create(['type' => $this->scopeId('project')]);
 
         $this->postJson('/api/documentations', [
-            'type' => $this->scopeId('post'),
-            'title' => 'Doc post',
+            'type' => $this->scopeId('document'),
+            'title' => 'Plain document',
             'implementations' => [['id' => $implementation->id, 'relation_id' => $this->relationId('documents')]],
         ])->assertCreated();
 
         $this->postJson('/api/documentations', [
-            'type' => $this->scopeId('post'),
+            'type' => $this->scopeId('document'),
             'title' => 'Wrong direction',
             'implementations' => [['id' => $implementation->id, 'relation_id' => $this->relationId('documentedBy')]],
         ])->assertUnprocessable()->assertJsonValidationErrors(['implementations.0.relation_id']);

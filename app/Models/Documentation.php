@@ -126,6 +126,12 @@ class Documentation extends Model
         return $id === null ? null : (int) $id;
     }
 
+    /** 文章的內文、日期與來源欄位（`source_*`）放在哪一筆：還存成文件的文章就在自己身上。見 `Implementation::articleFields()`。 */
+    public function articleFields(): self
+    {
+        return $this;
+    }
+
     /** 只留文章，條件跟 `isArticle()` 一致。 */
     public function scopeArticles(Builder $query): Builder
     {

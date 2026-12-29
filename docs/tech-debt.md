@@ -13,7 +13,7 @@
 - **為什麼現在不修**：影子模式（`NomenRecorder`）只是另外記一份，不影響原本寫的邊；每篇都算能讓單篇匯入完就拿到最新的解析結果，程式也比較單純。資料量小的時候，改成整批一次的收益看不出來。
 - **重新評估的條件**：文章匯入明顯變慢；或站上技術與專案合計成長到數百筆以上。
 - **淘汰條件**：匯入改成整批匯入完才呼叫一次 `resolveAll()`（做法方向：`ArticleAboutLinker` 只記錄，由 `ArticleSourceService` 在整批結束後呼叫 `NomenRecorder::resolve()`），這一條就刪掉。
-- **程式位置**：`app/Services/NomenRecorder.php:85`（呼叫處）、`app/Services/NomenResolver.php:111`（`resolveAll()`）、`app/Services/ArticleAboutLinker.php:89`（每篇文章呼叫 `recordArticle()`）、`app/Services/ArticleSourceService.php:302`（逐篇呼叫 `ArticleAboutLinker::link()`）。
+- **程式位置**：`app/Services/NomenRecorder.php:87`（呼叫處）、`app/Services/NomenResolver.php:121`（`resolveAll()`）、`app/Services/ArticleAboutLinker.php:118`（每篇文章呼叫 `recordArticle()`）、`app/Services/ArticleSourceService.php:382`（逐篇呼叫 `ArticleAboutLinker::link()`）。
 
 ## 技術（techniques）沒有管理畫面
 

@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\ArticleUnit;
 use App\Models\Documentation;
+use App\Models\Implementation;
 use App\Models\Nomen;
 
 /**
@@ -85,8 +86,8 @@ final class ArticleChangeSummary
     /**
      * 一批項目的差異摘要。不管幾篇，只多兩次查詢（站上的段落單位、看過的名稱）。
      *
-     * @param  list<array{row: Documentation, title: string|null, digest: Digest|null}>  $entries  `changed`、`conflict` 的項目
-     * @return array<int, array{reason: Reason, paragraphs: Paragraphs|null}> 文章 id => 摘要；沒有摘要（`digest` 是 null）的項目不在裡面
+     * @param  list<array{row: Documentation|Implementation, title: string|null, digest: Digest|null}>  $entries  `changed`、`conflict` 的項目
+     * @return array<string, array{reason: Reason, paragraphs: Paragraphs|null}> `key()` => 摘要；沒有摘要（`digest` 是 null）的項目不在裡面
      */
     public function summaries(array $entries): array
     {
@@ -95,20 +96,26 @@ final class ArticleChangeSummary
             return [];
         }
 
-        $ids = array_map(fn (array $entry) => $entry['row']->id, $entries);
-        $stored = $this->storedUnits($ids);
-        $seen = $this->seenNames($ids);
+        $articles = array_column($entries, 'row');
+        $stored = $this->storedUnits($articles);
+        $seen = $this->seenNames($articles);
 
         $summaries = [];
         foreach ($entries as $entry) {
-            $id = $entry['row']->id;
-            $summaries[$id] = [
-                'reason' => $this->reason($entry['title'], $entry['digest'], $entry['row'], $seen[$id] ?? []),
-                'paragraphs' => $this->paragraphs($entry['digest']['units'], $stored[$id] ?? []),
+            $key = self::key($entry['row']);
+            $summaries[$key] = [
+                'reason' => $this->reason($entry['title'], $entry['digest'], $entry['row'], $seen[$key] ?? []),
+                'paragraphs' => $this->paragraphs($entry['digest']['units'], $stored[$key] ?? []),
             ];
         }
 
         return $summaries;
+    }
+
+    /** 兩種存法的文章可能有相同的 id，分得出是哪一篇的鍵。 */
+    public static function key(Documentation|Implementation $article): string
+    {
+        return NomenRecorder::articleContext($article).':'.$article->id;
     }
 
     /**
@@ -116,7 +123,7 @@ final class ArticleChangeSummary
      * @param  array<string, array<string, true>>  $seen  欄位 => 這篇文章看過的名稱（正規化後）
      * @return Reason
      */
-    public function reason(?string $title, array $digest, Documentation $row, array $seen): array
+    public function reason(?string $title, array $digest, Documentation|Implementation $row, array $seen): array
     {
         $fields = [];
 
@@ -125,7 +132,7 @@ final class ArticleChangeSummary
         }
         // 來源沒寫日期時匯入不動站上的值，所以只有來源有寫的才比
         if ($digest['creation_date'] !== null
-            && ArticleSourceService::normalizedDate($digest['creation_date']) !== ArticleSourceService::normalizedDate($row->creation_date)) {
+            && ArticleSourceService::normalizedDate($digest['creation_date']) !== ArticleSourceService::normalizedDate($row->articleFields()->creation_date)) {
             $fields[] = 'creation_date';
         }
         foreach (['about_techniques' => $digest['about']['techniques'], 'about_projects' => $digest['about']['projects']] as $field => $names) {
@@ -140,7 +147,7 @@ final class ArticleChangeSummary
 
         return [
             'front_matter_fields' => $fields,
-            'body_changed' => ! hash_equals($digest['body_hash'], hash('sha256', (string) $row->body)),
+            'body_changed' => ! hash_equals($digest['body_hash'], hash('sha256', (string) $row->articleFields()->body)),
         ];
     }
 
@@ -281,18 +288,20 @@ final class ArticleChangeSummary
     /**
      * 站上還在的單位（沒有 `removed_at`），只取比對要用的欄位，不讀內文。
      *
-     * @param  list<int>  $articleIds
-     * @return array<int, list<Stored>> 文章 id => 單位，照建立的先後
+     * @param  list<Documentation|Implementation>  $articles
+     * @return array<string, list<Stored>> `key()` => 單位，照建立的先後
      */
-    private function storedUnits(array $articleIds): array
+    private function storedUnits(array $articles): array
     {
+        $ids = self::idsByContext($articles);
         $byArticle = [];
         foreach (ArticleUnit::query()
-            ->whereIn('article_id', $articleIds)
+            ->where(fn ($query) => $query->whereIn('article_id', $ids[Nomen::CONTEXT_DOCUMENTATION])->orWhereIn('implementation_id', $ids[Nomen::CONTEXT_IMPLEMENTATION]))
             ->whereNull('removed_at')
             ->orderBy('id')
-            ->get(['id', 'article_id', 'unit_id', 'parent_id', 'heading', 'content_hash']) as $row) {
-            $byArticle[$row->article_id][] = [
+            ->get(['id', 'article_id', 'implementation_id', 'unit_id', 'parent_id', 'heading', 'content_hash']) as $row) {
+            $key = $row->implementation_id === null ? Nomen::CONTEXT_DOCUMENTATION.':'.$row->article_id : Nomen::CONTEXT_IMPLEMENTATION.':'.$row->implementation_id;
+            $byArticle[$key][] = [
                 'id' => $row->id,
                 'unit_id' => $row->unit_id,
                 'parent_id' => $row->parent_id,
@@ -307,21 +316,39 @@ final class ArticleChangeSummary
     /**
      * 每篇文章的 `about_*` 看過哪些名稱（`nomens` 裡的 `normalized`）。
      *
-     * @param  list<int>  $articleIds
-     * @return array<int, array<string, array<string, true>>> 文章 id => 欄位 => 正規化後的名稱
+     * @param  list<Documentation|Implementation>  $articles
+     * @return array<string, array<string, array<string, true>>> `key()` => 欄位 => 正規化後的名稱
      */
-    private function seenNames(array $articleIds): array
+    private function seenNames(array $articles): array
     {
+        $ids = self::idsByContext($articles);
         $fieldBySource = array_flip(self::ABOUT_SOURCES);
         $seen = [];
         foreach (Nomen::query()
             ->whereIn('source', array_keys($fieldBySource))
-            ->where('context_type', Nomen::CONTEXT_DOCUMENTATION)
-            ->whereIn('context_id', $articleIds)
-            ->get(['source', 'context_id', 'normalized']) as $nomen) {
-            $seen[(int) $nomen->context_id][$fieldBySource[$nomen->source]][$nomen->normalized] = true;
+            ->where(function ($query) use ($ids) {
+                foreach ($ids as $context => $contextIds) {
+                    $query->orWhere(fn ($article) => $article->where('context_type', $context)->whereIn('context_id', $contextIds));
+                }
+            })
+            ->get(['source', 'context_type', 'context_id', 'normalized']) as $nomen) {
+            $seen[$nomen->context_type.':'.$nomen->context_id][$fieldBySource[$nomen->source]][$nomen->normalized] = true;
         }
 
         return $seen;
+    }
+
+    /**
+     * @param  list<Documentation|Implementation>  $articles
+     * @return array<string, list<int>> 出處（`NomenRecorder::articleContext()`）=> 文章的 id，兩種都有鍵
+     */
+    private static function idsByContext(array $articles): array
+    {
+        $ids = [Nomen::CONTEXT_DOCUMENTATION => [], Nomen::CONTEXT_IMPLEMENTATION => []];
+        foreach ($articles as $article) {
+            $ids[NomenRecorder::articleContext($article)][] = $article->id;
+        }
+
+        return $ids;
     }
 }

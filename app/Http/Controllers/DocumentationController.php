@@ -37,7 +37,7 @@ class DocumentationController extends Controller
 
     #[Endpoint(
         title: '建立文件',
-        description: '建立一篇文件，並可同時指定關聯的技術與實作。需要登入並有建立權限。分類是文章（post）時，內文會一併切成段落單位，來源節列的網址會建成被引用的文件並連過去，新建的文件標題用那一頁的官方標題（建立時抓取，抓不到用連結文字）；標題行尾的 {#id} 有重複或太長時回 422，文件不會建立。',
+        description: '建立一篇文件，並可同時指定關聯的技術與實作。不能建立文章：分類是文章（post）時回 422，請改用 `/api/articles`。需要登入並有建立權限。',
     )]
     public function store(StoreDocumentationRequest $request)
     {
@@ -67,7 +67,7 @@ class DocumentationController extends Controller
 
     #[Endpoint(
         title: '更新文件',
-        description: '更新文件欄位；有帶技術或實作時一併同步關聯。需要登入並有更新權限。分類是文章（post）而且內文有改時，段落單位與來源節的引用會一併更新；標題行尾的 {#id} 有重複或太長時回 422，文件不會更新。文章引用的文件只有在至少一篇已發布的文章引用時才公開，文章改發布狀態時跟著重算。',
+        description: '更新文件欄位；有帶技術或實作時一併同步關聯，沒帶到的會移除（改存成作品的文章例外，不會移除）。需要登入並有更新權限。不能把別種文件的分類改成文章（post），會回 422，新增文章請用 `/api/articles`；還存成文件的文章照舊可以更新，內文有改時，段落單位與來源節的引用會一併更新；標題行尾的 {#id} 有重複或太長時回 422，文件不會更新。文章引用的文件只有在至少一篇已發布的文章引用時才公開，文章改發布狀態時跟著重算。',
     )]
     public function update(UpdateDocumentationRequest $request, Documentation $documentation)
     {
