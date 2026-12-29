@@ -24,6 +24,7 @@
 | `app/Console/Commands/`              | artisan 指令                                                  | `SyncGitHubRepos`                         |
 | `app/Traits/`                        | 跨層共用的 trait                                              | `SyncsPivotRelations`                     |
 | `config/`                            | 設定檔；同步用的對照表（不是資料庫資料）也放這裡              | `package_technologies.php`                |
+| `database/standby_migrations/`       | 事先寫好、測過，平常不執行的退回 migration；檔名不帶時間戳記，要用時複製到 `database/migrations/` 並加上 | `move_articles_back_to_documentations.php` |
 | `database/seeders/fixtures/`         | seeder 讀的固定資料（JSON、Markdown）                         | `github-repos-snapshot.json`              |
 | `tests/Feature/`、`tests/Unit/`      | 測試，見 [`testing.md`](testing.md)                           |                                           |
 | `tests/Concerns/`                    | 測試共用的 trait                                              | `CapturesSecurityEvents`                  |
