@@ -18,17 +18,23 @@ use Illuminate\Support\Facades\Schema;
  * 名單以外的邊都不動。特別是 my-dev-grid 的 Blade 與 CSS：以前確實用過，留著當紀錄。
  *
  * 大小從哪裡來：`nomens` 的 `github_language` 列，`weight` 是每天同步讀到的位元組數。不在 migration 裡呼叫 GitHub：
- * 部署會因此多一個外部相依，而且這裡要的數字資料庫已經有了。這份數字要同時符合兩點才採用，不然當作沒有：
+ * 部署會因此多一個外部相依，而且這裡要的數字資料庫已經有了。這份數字要同時符合兩點才算可用：
  * - 是最新一次同步寫的（`last_seen_at` 等於同步來源裡最新的時間，跟 `NomenResolver::current()` 同一個判斷）。
  *   `nomens` 只增不刪，語言統計讀取失敗或那個語言已經不在專案裡時，留下的是舊的大小。
  * - 最新一次同步在 MAX_AGE_DAYS 天內。同步每天跑，超過就是同步或影子紀錄壞了，大小可能已經過時。
+ *
+ * 語言已經不在專案裡：大小是舊的，但最新一次同步記下了這個專案別的語言，而且最後記下的大小不到 1 KB，就當作這個語言
+ * 已經從專案移除，照樣刪。再同步也不會有新的大小，停下來等不到結果。
+ * 這不會把讀取失敗當成移除：一個專案的語言是一次請求整份讀回來、在同一個 transaction 裡寫進 `nomens`，失敗或讀到空的時候
+ * 一列新的都不會有，所以看得到別的語言就表示整份都讀到了。整個專案都沒有新的語言列時照舊停下來。
+ * 最後記下的大小有 1 KB 以上時也停下來：以前真的有用到，要由人決定那條邊留不留。
  *
  * 先把每一條都判斷完，再動手。每一條依序判斷，結果有四種：
  * - 停下來（丟例外，列出所有停下來的項目，什麼都不改，這支 migration 也不算跑過）：資料庫有這些專案，資料卻對不上預期。
  *   - 專案（url）或技術（title，不分大小寫、版本留空）找不到、或沒軟刪除的不只一筆。不寫死 id。技術不沿別名或「改用」
  *     往下找：Procfile 可能是 Heroku 的別名，跟過去會刪到 Heroku 那條。
  *   - 找不到述詞 `usedBy`。
- *   - 原因是 SMALL，但沒有可用的大小（沒有記錄、是舊的、或最新一次同步太久以前）。
+ *   - 原因是 SMALL，但沒有可用的大小（沒有記錄、是舊的、或最新一次同步太久以前），也不符合上面「已經不在專案裡」。
  *   - 原因是 REPLACED，但專案沒有 Heroku 的 `usedBy`。
  *   只記 log 就放行的話，migration 會被記成跑過，這幾條就永遠留著、也沒有人發現。
  * - 留著：這條邊有理由存在，記進 info log 的 `kept`。
@@ -37,7 +43,7 @@ use Illuminate\Support\Facades\Schema;
  *     這條邊就不只是語言誤判，而且刪了下次同步會照那個證據再建一條。
  *   - 原因是 SMALL，但現在已經有 1 KB 以上。
  * - 已經不在：這一對沒有 `usedBy` 的列。目的已經達到，記進 info log 的 `absent`。
- * - 刪掉：其他都符合的。
+ * - 刪掉：其他都符合的。因為語言已經不在專案裡而刪的，另外列在 info log 的 `gone`。
  *
  * 名單上的專案一個都沒有（全新的資料庫、測試環境）時什麼都不做。
  *
@@ -95,6 +101,9 @@ return new class extends Migration
 
     private const DELETE = 'delete';
 
+    /** 也是刪掉，只是原因是語言已經不在專案裡，log 要分開列 */
+    private const GONE = 'gone';
+
     public function up(): void
     {
         $urls = array_unique(array_column(self::EDGES, 0));
@@ -105,7 +114,7 @@ return new class extends Migration
         DB::transaction(function () {
             $usedBy = $this->uniqueId('relations', 'name', 'usedBy');
             $latestSync = $this->latestUsableSync();
-            $results = [self::STOP => [], self::KEEP => [], self::ABSENT => [], self::DELETE => []];
+            $results = [self::STOP => [], self::KEEP => [], self::ABSENT => [], self::DELETE => [], self::GONE => []];
 
             foreach (self::EDGES as [$url, $title, $reason]) {
                 $label = basename($url)." → {$title}";
@@ -117,13 +126,14 @@ return new class extends Migration
                 throw new RuntimeException($this->stopMessage($results[self::STOP]));
             }
 
+            $deleting = $results[self::DELETE] + $results[self::GONE];
             $before = DB::table('technique_implementation')->count();
-            foreach ($results[self::DELETE] as $label => $edge) {
+            foreach ($deleting as $label => $edge) {
                 $this->delete($edge, $label);
             }
             $after = DB::table('technique_implementation')->count();
 
-            $expected = count($results[self::DELETE]);
+            $expected = count($deleting);
             if ($before - $after !== $expected) {
                 throw new RuntimeException("預期總共刪 {$expected} 列，實際少了 ".($before - $after).' 列');
             }
@@ -131,7 +141,8 @@ return new class extends Migration
             Log::info('資料修正：刪掉誤判的語言邊', [
                 'before' => $before,
                 'after' => $after,
-                'deleted' => array_keys($results[self::DELETE]),
+                'deleted' => array_keys($deleting),
+                'gone' => array_keys($results[self::GONE]),
                 'kept' => $this->lines($results[self::KEEP]),
                 'absent' => array_keys($results[self::ABSENT]),
             ]);
@@ -173,6 +184,9 @@ return new class extends Migration
         }
         if ($reason === self::SMALL) {
             $bytes = $this->currentBytes($project, mb_strtolower($title), $latestSync);
+            if ($bytes === null && $this->isGone($project, mb_strtolower($title), $latestSync)) {
+                return [self::GONE, $edge];
+            }
             if ($bytes === null) {
                 return [self::STOP, '沒有最近一次同步的大小'];
             }
@@ -223,6 +237,22 @@ return new class extends Migration
             ->value('weight');
 
         return $bytes === null ? null : (int) $bytes;
+    }
+
+    /** 語言已經不在專案裡，見類別說明。只在 `currentBytes()` 回 null 時呼叫：有記大小就一定是舊的 */
+    private function isGone(int $project, string $language, ?string $latestSync): bool
+    {
+        if ($latestSync === null) {
+            return false;
+        }
+
+        $languages = fn () => DB::table('nomens')
+            ->where(['source' => 'github_language', 'context_type' => 'implementation', 'context_id' => $project]);
+        $lastBytes = $languages()->where('normalized', $language)->value('weight');
+
+        return $lastBytes !== null
+            && (int) $lastBytes < self::MIN_LANGUAGE_BYTES
+            && $languages()->where('last_seen_at', $latestSync)->exists();
     }
 
     /** 除了這個語言名稱自己以外，這個專案還有沒有別的名稱指到同一個技術 */
