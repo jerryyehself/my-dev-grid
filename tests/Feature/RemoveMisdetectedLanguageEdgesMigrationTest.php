@@ -12,6 +12,7 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -174,11 +175,12 @@ class RemoveMisdetectedLanguageEdgesMigrationTest extends TestCase
      *
      * @param  array<string, string>  $kept  留下的邊 => log 裡的原因
      * @param  list<string>  $absent  本來就沒有的邊
+     * @param  list<string>  $goneLanguages  因為語言已經不在專案裡而刪的邊，排在其他刪掉的後面
      */
-    private function assertUpKeepsOnly(array $kept, array $absent = []): void
+    private function assertUpKeepsOnly(array $kept, array $absent = [], array $goneLanguages = []): void
     {
         $before = $this->snapshot();
-        $deleted = array_values(array_diff($this->listed(), array_keys($kept), $absent));
+        $deleted = [...array_diff($this->listed(), array_keys($kept), $absent, $goneLanguages), ...$goneLanguages];
         $gone = array_map(fn (string $label) => (int) $this->edgeQuery($label)->value('id'), $deleted);
         Log::spy();
 
@@ -187,7 +189,7 @@ class RemoveMisdetectedLanguageEdgesMigrationTest extends TestCase
         $this->assertSame(array_diff_key($before, array_flip($gone)), $this->snapshot());
         $lines = array_map(fn (string $label, string $reason) => "{$label}（{$reason}）", array_keys($kept), $kept);
         Log::shouldHaveReceived('info')->once()->withArgs(fn (string $message, array $context) => $context['deleted'] === $deleted
-            && $context['kept'] === $lines && $context['absent'] === $absent);
+            && $context['gone'] === $goneLanguages && $context['kept'] === $lines && $context['absent'] === $absent);
     }
 
     /**
@@ -320,16 +322,122 @@ class RemoveMisdetectedLanguageEdgesMigrationTest extends TestCase
         $this->assertUpStops(['marqee-maker → Shell' => '沒有最近一次同步的大小']);
     }
 
-    #[TestDox('最新一次同步沒看到這個語言（讀取失敗或已經移除）：舊的大小不算數，停下來')]
-    public function test_size_from_an_older_sync_is_not_used(): void
+    /**
+     * 正式環境的形狀，之後又同步了一次，shorturl 已經沒有 Shell、其他語言還在。
+     *
+     * @param  int|null  $lastBytes  Shell 還在時最後記下的大小，null 是沒有大小
+     * @param  array<string, list<string>>  $topics
+     */
+    private function shellGoneFromShorturl(?int $lastBytes = 898, array $topics = []): void
     {
-        $this->productionShape();
+        $this->productionShape(array_replace_recursive(self::LANGUAGES, ['shorturl' => ['Shell' => $lastBytes]]), $topics);
         $languages = self::LANGUAGES;
-        $languages['isbn-scanner'] = [];
-        $this->sync('2026-12-26 08:00:00', $languages);
+        unset($languages['shorturl']['Shell']);
+        $this->sync('2026-12-26 08:00:00', $languages, $topics);
+        Carbon::setTestNow(self::MIGRATED_AT);
+    }
+
+    #[TestDox('語言已經不在專案裡、專案的其他語言有讀到、最後的大小不到 1 KB：照刪，log 另外列出；可以重跑，down() 原樣還原')]
+    public function test_small_language_gone_from_the_project_is_deleted(): void
+    {
+        $this->shellGoneFromShorturl(1023);
+        $before = $this->snapshot();
+
+        $this->assertUpKeepsOnly([], goneLanguages: ['shorturl → Shell']);
+
+        $after = $this->snapshot();
+        $this->assertCount(count($before) - 13, $after);
+        $this->migration->up();
+        $this->assertSame($after, $this->snapshot());
+        $this->assertSame(13, DB::table(self::BACKUP)->count());
+
+        $this->migration->down();
+        $this->assertSame($before, $this->snapshot());
+    }
+
+    /** @return array<string, array{0: int|null}> */
+    public static function sizesThatAreNotSmall(): array
+    {
+        return ['剛好 1 KB' => [1024], '沒有記到大小' => [null]];
+    }
+
+    #[DataProvider('sizesThatAreNotSmall')]
+    #[TestDox('語言已經不在專案裡，但最後的大小有 1 KB 以上或沒有記到：停下來')]
+    public function test_gone_language_that_was_not_small_stops(?int $lastBytes): void
+    {
+        $this->shellGoneFromShorturl($lastBytes);
+
+        $this->assertUpStops(['shorturl → Shell' => '沒有最近一次同步的大小']);
+    }
+
+    #[TestDox('最新一次同步沒有這個專案的任何語言（只有 topic 是新的）：分不出是讀取失敗還是移除，停下來')]
+    public function test_project_without_any_fresh_language_stops(): void
+    {
+        $topics = ['isbn-scanner' => ['barcode']];
+        $this->productionShape(topics: $topics);
+        $this->sync('2026-12-26 08:00:00', array_replace(self::LANGUAGES, ['isbn-scanner' => []]), $topics);
         Carbon::setTestNow(self::MIGRATED_AT);
 
         $this->assertUpStops(['isbn-scanner → CSS' => '沒有最近一次同步的大小']);
+    }
+
+    /** @return array<string, array{0: int, 1: string}> */
+    public static function failedLanguageReads(): array
+    {
+        return ['伺服器錯誤' => [500, ''], '被限流' => [403, '{"message":"API rate limit exceeded"}'], '空的' => [200, '{}'], '不是 JSON' => [200, '{"PHP": 1']];
+    }
+
+    #[DataProvider('failedLanguageReads')]
+    #[TestDox('從 GitHub 讀某個專案的語言失敗或讀到空的：不會寫出新的語言列，不會被當成語言已經移除，停下來')]
+    public function test_failed_language_read_is_not_taken_for_a_removal(int $status, string $body): void
+    {
+        $this->productionShape();
+        $ids = Implementation::whereNotNull('git_repo_id')->pluck('git_repo_id', 'title');
+        $repos = $ids->map(fn ($id, string $name) => [
+            'id' => (int) $id, 'private' => false, 'name' => $name, 'html_url' => "https://github.com/jerryyehself/{$name}",
+            'languages_url' => "https://api.github.com/repos/jerryyehself/{$name}/languages", 'topics' => ['demo'],
+            'owner' => ['login' => 'jerryyehself'],
+        ])->values()->all();
+        Http::fake([
+            'https://api.github.com/user/repos*' => Http::sequence()->push($repos)->push([]),
+            'https://api.github.com/repos/jerryyehself/shorturl/languages' => Http::response($body, $status),
+            'https://api.github.com/repos/*/languages' => fn ($request) => Http::response(self::LANGUAGES[basename(dirname($request->url()))]),
+            'https://api.github.com/repos/*' => Http::response(status: 409),
+        ]);
+        Carbon::setTestNow('2026-12-26 08:00:00');
+        (new SaveReposDataService)->save_repos_data();
+        Carbon::setTestNow(self::MIGRATED_AT);
+
+        $this->assertUpStops([
+            'shorturl → HTML' => '沒有最近一次同步的大小',
+            'shorturl → Shell' => '沒有最近一次同步的大小',
+        ]);
+    }
+
+    #[TestDox('語言已經不在專案裡，但最新一次同步超過三天：停下來')]
+    public function test_gone_language_with_a_stale_sync_stops(): void
+    {
+        $this->shellGoneFromShorturl();
+        Carbon::setTestNow('2026-12-29 08:00:01');
+
+        $this->assertUpStops($this->allSmall('沒有最近一次同步的大小'));
+    }
+
+    #[TestDox('語言已經不在專案裡，但後台指定過：留著')]
+    public function test_gone_language_set_by_hand_is_kept(): void
+    {
+        $this->shellGoneFromShorturl();
+        $this->edgeQuery('shorturl → Shell')->update(['manually_set_at' => '2026-12-01 00:00:00']);
+
+        $this->assertUpKeepsOnly(['shorturl → Shell' => '在後台指定過']);
+    }
+
+    #[TestDox('語言已經不在專案裡，但 topic 也指到這個技術：留著')]
+    public function test_gone_language_with_other_evidence_is_kept(): void
+    {
+        $this->shellGoneFromShorturl(topics: ['shorturl' => ['shell']]);
+
+        $this->assertUpKeepsOnly(['shorturl → Shell' => 'topic、套件清單或其他語言也指到這個技術']);
     }
 
     /** @return array<string, array{0: string, 1: bool}> */
